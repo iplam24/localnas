@@ -57,22 +57,36 @@
     $("app-shell").classList.remove("hidden");
   }
 
+  function switchTab(tab) {
+    document.querySelectorAll(".nav-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    $("tab-gallery").classList.toggle("hidden", tab !== "gallery");
+    $("tab-admin").classList.toggle("hidden", tab !== "admin");
+    if (tab === "admin") {
+      loadDrives();
+      loadStats();
+      loadTokens();
+      loadNetworkInfo();
+    }
+  }
+
   async function init() {
     bindEvents();
     try {
       const res = await fetch("/api/auth/me", { credentials: "same-origin" });
       const data = await res.json();
-      if (!data.storageOnline) {
-        showLogin(true);
-        return;
-      }
       if (!data.authenticated) {
-        showLogin(false);
+        showLogin(!data.storageOnline);
         return;
       }
       showApp();
       $("qr-server-url").value = window.location.origin;
-      await Promise.all([loadAlbums(), loadGallery(true), loadStats(), loadNetworkInfo()]);
+      if (!data.storageOnline) {
+        switchTab("admin");
+        return;
+      }
+      await Promise.all([loadAlbums(), loadGallery(true), loadStats(), loadNetworkInfo(), loadDrives()]);
     } catch {
       showLogin(false);
     }
@@ -96,9 +110,15 @@
         return;
       }
       $("login-password").value = "";
+      const meRes = await fetch("/api/auth/me", { credentials: "same-origin" });
+      const me = await meRes.json().catch(() => ({}));
       showApp();
       $("qr-server-url").value = window.location.origin;
-      await Promise.all([loadAlbums(), loadGallery(true), loadStats(), loadNetworkInfo()]);
+      if (!me.storageOnline) {
+        switchTab("admin");
+        return;
+      }
+      await Promise.all([loadAlbums(), loadGallery(true), loadStats(), loadNetworkInfo(), loadDrives()]);
     });
 
     $("logout-btn").addEventListener("click", async () => {
@@ -107,18 +127,7 @@
     });
 
     document.querySelectorAll(".nav-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        const tab = btn.dataset.tab;
-        $("tab-gallery").classList.toggle("hidden", tab !== "gallery");
-        $("tab-admin").classList.toggle("hidden", tab !== "admin");
-        if (tab === "admin") {
-          loadStats();
-          loadTokens();
-          loadNetworkInfo();
-        }
-      });
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
 
     document.querySelectorAll(".filter-pill").forEach((pill) => {
@@ -198,6 +207,41 @@
     });
 
     // Admin actions
+    $("refresh-drives-btn").addEventListener("click", loadDrives);
+
+    $("vault-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = $("vault-msg");
+      const btn = $("vault-save-btn");
+      const vaultPath = $("vault-path-input").value.trim();
+      const copyAuth = $("vault-copy-auth").checked;
+      msg.textContent = "Đang kiểm tra quyền ghi và chuyển ổ lưu trữ...";
+      msg.style.color = "var(--muted)";
+      btn.disabled = true;
+
+      try {
+        const res = await apiFetch("/api/admin/vault", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ vaultPath, copyAuth }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          msg.textContent = data.error || "Không áp dụng được ổ đĩa này.";
+          msg.style.color = "#f87171";
+          return;
+        }
+        msg.textContent = `Đã chuyển ổ lưu trữ sang "${data.vaultPath}" thành công!`;
+        msg.style.color = "#6ee7b7";
+        await Promise.all([loadDrives(), loadStats(), loadTokens(), loadAlbums(), loadGallery(true)]);
+      } catch (err) {
+        msg.textContent = `Lỗi: ${err.message}`;
+        msg.style.color = "#f87171";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     $("refresh-stats-btn").addEventListener("click", () => {
       loadStats();
       loadTokens();
@@ -528,6 +572,51 @@
     if (res.ok) {
       closeLightbox();
       await Promise.all([loadGallery(true), loadStats(), loadAlbums()]);
+    }
+  }
+
+  async function loadDrives() {
+    try {
+      const res = await apiFetch("/api/admin/drives");
+      if (!res.ok) return;
+      const data = await res.json();
+      const input = $("vault-path-input");
+      if (data.currentVaultPath) {
+        input.value = data.currentVaultPath;
+      }
+
+      const list = $("drives-list");
+      list.innerHTML = "";
+      for (const d of data.drives || []) {
+        const used = d.totalBytes > 0 ? d.totalBytes - d.freeBytes : 0;
+        const pct = d.totalBytes > 0 ? Math.min(100, Math.round((used / d.totalBytes) * 100)) : 0;
+
+        const card = document.createElement("div");
+        card.className = `drive-card${d.isCurrent ? " selected" : ""}`;
+        card.innerHTML = `
+          <div class="drive-top">
+            <span class="drive-name">💽 ${escapeHtml(d.name)} (${escapeHtml(d.label)})</span>
+            <div class="drive-badges">
+              ${d.isCurrent ? '<span class="drive-badge active">Đang dùng</span>' : ""}
+              ${d.hasExistingVault ? '<span class="drive-badge vault">Có sẵn Vault</span>' : ""}
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" style="width:${pct}%"></div>
+          </div>
+          <div class="muted" style="font-size:12px">
+            Trống ${formatBytes(d.freeBytes)} / ${formatBytes(d.totalBytes)} • ${escapeHtml(d.format || d.driveType)}
+          </div>
+        `;
+        card.addEventListener("click", () => {
+          document.querySelectorAll(".drive-card").forEach((c) => c.classList.remove("selected"));
+          card.classList.add("selected");
+          input.value = d.isCurrent && data.currentVaultPath ? data.currentVaultPath : d.suggestedVaultPath;
+        });
+        list.appendChild(card);
+      }
+    } catch {
+      // ignore
     }
   }
 

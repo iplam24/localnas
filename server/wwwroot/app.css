@@ -400,6 +400,59 @@ input:focus, select:focus { outline: 2px solid var(--primary); border-color: tra
   color: #6ee7b7;
 }
 .net-chip:hover { filter: brightness(1.15); }
+.card-wide { grid-column: 1 / -1; }
+.card-head-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.card-head-row h2 { margin: 0 0 4px; }
+.drives-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.drive-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.drive-card:hover { border-color: rgba(59, 130, 246, 0.55); background: #131822; }
+.drive-card.selected { border: 2px solid var(--primary); background: rgba(59, 130, 246, 0.08); }
+.drive-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.drive-name { font-weight: 700; font-size: 15px; }
+.drive-badges { display: flex; gap: 4px; flex-wrap: wrap; }
+.drive-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.drive-badge.active { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+.drive-badge.vault { background: rgba(59, 130, 246, 0.2); color: #93c5fd; }
+.vault-form { display: flex; flex-direction: column; gap: 10px; }
+.vault-input-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.vault-input-row input { flex: 1; min-width: 240px; }
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.checkbox-row input[type="checkbox"] { width: auto; }
 
 .qr-result {
   margin-top: 16px;

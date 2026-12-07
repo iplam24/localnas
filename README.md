@@ -138,20 +138,16 @@ Tham số hỗ trợ:
 - `-VaultPath` (mặc định `E:\UpAnhVault`)
 - `-IdleTimeoutMinutes` (mặc định `20`; đặt `0` nếu muốn AppPool luôn thức)
 
-### Cách 2: Tạo thủ công trên IIS Manager
+### Cách 2: Tạo nhanh trên IIS Manager & Chọn ổ đĩa trực tiếp trên Web
 1. Trong **IIS Manager** -> **Add Website**:
    - Site name: `UPANH`, Physical path: `D:\upanh\publish`, Port: `9800` (IP: `All Unassigned`).
 2. Vào **Application Pools** -> nháy đúp `UPANH` -> đổi **.NET CLR version** thành **`No Managed Code`**.
-3. Sửa `D:\upanh\publish\appsettings.json`, đặt `"VaultPath": "E:\\UpAnhVault"` và `"AutoCreateVaultMarker": false`.
-4. Mở **PowerShell (Run as Administrator)** tạo file chốt `.upanh-vault`, cấp quyền NTFS và mở Firewall:
+3. Mở **PowerShell (Run as Administrator)** cấp quyền đọc cho thư mục publish và mở Firewall (chỉ 2 dòng):
    ```powershell
-   New-Item -ItemType Directory -Path "E:\UpAnhVault" -Force | Out-Null
-   New-Item -ItemType File -Path "E:\UpAnhVault\.upanh-vault" -Force | Out-Null
-   icacls "E:\UpAnhVault" /grant "IIS AppPool\UPANH:(OI)(CI)M" /T
    icacls "D:\upanh\publish" /grant "IIS AppPool\UPANH:(OI)(CI)RX" /T
    New-NetFirewallRule -DisplayName "UpAnh IIS 9800" -Direction Inbound -Protocol TCP -LocalPort 9800 -Action Allow -Profile Any
    ```
-5. Kiểm tra nhanh: mở `http://localhost:9800/api/health` thấy `"ok": true, "storageOnline": true` là thành công.
+4. Mở trình duyệt vào `http://localhost:9800`, đăng nhập (`upanh123`), sau đó ngay trong tab **Quản trị & QR -> Chọn ổ cứng & Thư mục lưu trữ**, bấm chọn ổ cứng của bạn (ví dụ `E:\`) và nhấn **Áp dụng ổ lưu trữ này** — hệ thống sẽ tự tạo `.upanh-vault`, cấu trúc thư mục, database SQLite và lưu lựa chọn mà không cần sửa `appsettings.json`.
 
 ---
 
@@ -193,7 +189,9 @@ Tham số hỗ trợ:
 | | `POST /api/media/batch-restore` | Khôi phục hàng loạt từ Thùng rác |
 | | `POST /api/media/trash/empty` | Dọn sạch Thùng rác giải phóng ổ cứng |
 | | `GET /api/stats` | Dung lượng ổ đĩa, số ảnh/video/file/thùng rác, RAM tiến trình |
-| **Admin** | `GET /api/admin/network-info` | Tự nhận diện IP Tailscale & LAN của PC |
+| **Admin** | `GET /api/admin/drives` | Liệt kê ổ đĩa sẵn sàng trên PC & trạng thái Vault |
+| | `POST /api/admin/vault` | Chọn / chuyển đổi ổ cứng & thư mục lưu trữ trực tiếp từ Web |
+| | `GET /api/admin/network-info` | Tự nhận diện IP Tailscale & LAN của PC |
 | | `POST /api/admin/pairing-qr` | Sinh Device Token + QR code (tự đổi `localhost` -> Tailscale IP) |
 | | `GET/DELETE /api/admin/tokens` | Quản lý & thu hồi quyền thiết bị |
 | | `POST /api/admin/rebuild-thumbs` | Đưa ảnh thiếu thumbnail vào hàng đợi tạo lại |

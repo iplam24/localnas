@@ -23,21 +23,19 @@ public static class AuthEndpoints
         app.MapGet("/api/auth/me", (HttpContext ctx, AuthService auth, StorageGuard storage) =>
         {
             var online = storage.IsOnline();
-            var isAdmin = online && auth.IsAdmin(ctx);
-            var isAuthorized = online && auth.IsAuthorized(ctx);
+            var isAdmin = auth.IsAdmin(ctx);
+            var isAuthorized = isAdmin || (online && auth.IsAuthorized(ctx));
             return Results.Ok(new
             {
                 authenticated = isAuthorized,
                 isAdmin,
-                storageOnline = online
+                storageOnline = online,
+                vaultPath = storage.VaultPath
             });
         });
 
-        app.MapPost("/api/auth/login", (LoginRequest req, HttpContext ctx, AuthService auth, StorageGuard storage) =>
+        app.MapPost("/api/auth/login", (LoginRequest req, HttpContext ctx, AuthService auth) =>
         {
-            if (!storage.EnsureOnline())
-                return Results.Json(new { error = "Ổ cứng lưu trữ đang offline (thiếu file .upanh-vault)." }, statusCode: 503);
-
             if (string.IsNullOrEmpty(req.Password) || !auth.VerifyAdminPassword(req.Password))
                 return Results.Json(new { error = "Mật khẩu không đúng." }, statusCode: 401);
 

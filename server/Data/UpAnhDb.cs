@@ -7,7 +7,7 @@ public sealed class UpAnhDb
 {
     private readonly StorageGuard _storage;
     private readonly object _initLock = new();
-    private volatile bool _initialized;
+    private string? _initializedDbPath;
 
     public UpAnhDb(StorageGuard storage)
     {
@@ -29,19 +29,112 @@ public sealed class UpAnhDb
         return conn;
     }
 
+    public void ResetForVaultSwitch()
+    {
+        lock (_initLock)
+        {
+            SqliteConnection.ClearAllPools();
+            _initializedDbPath = null;
+        }
+    }
+
+    public void CopyAuthTablesFrom(string oldDbPath)
+    {
+        if (!File.Exists(oldDbPath) ||
+            string.Equals(oldDbPath, _storage.DbPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        EnsureInitialized();
+
+        var settingsRows = new List<(string Key, string Value)>();
+        var tokenRows = new List<(string Name, string Hash, string Prefix, string CreatedAt, string? LastUsedAt)>();
+
+        using (var oldConn = new SqliteConnection($"Data Source={oldDbPath};Mode=ReadOnly"))
+        {
+            oldConn.Open();
+            using (var sCmd = oldConn.CreateCommand())
+            {
+                sCmd.CommandText = "SELECT key, value FROM settings;";
+                using var r = sCmd.ExecuteReader();
+                while (r.Read())
+                {
+                    settingsRows.Add((r.GetString(0), r.GetString(1)));
+                }
+            }
+
+            using (var tCmd = oldConn.CreateCommand())
+            {
+                tCmd.CommandText = "SELECT name, token_hash, token_prefix, created_at, last_used_at FROM device_tokens;";
+                using var r = tCmd.ExecuteReader();
+                while (r.Read())
+                {
+                    tokenRows.Add((
+                        r.GetString(0),
+                        r.GetString(1),
+                        r.GetString(2),
+                        r.GetString(3),
+                        r.IsDBNull(4) ? null : r.GetString(4)));
+                }
+            }
+        }
+
+        using var newConn = OpenConnection();
+        using var tx = newConn.BeginTransaction();
+
+        foreach (var (key, value) in settingsRows)
+        {
+            using var cmd = newConn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO settings (key, value) VALUES ($k, $v);
+                """;
+            cmd.Parameters.AddWithValue("$k", key);
+            cmd.Parameters.AddWithValue("$v", value);
+            cmd.ExecuteNonQuery();
+        }
+
+        foreach (var (name, hash, prefix, createdAt, lastUsedAt) in tokenRows)
+        {
+            using var cmd = newConn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO device_tokens (name, token_hash, token_prefix, created_at, last_used_at)
+                VALUES ($n, $h, $p, $c, $l);
+                """;
+            cmd.Parameters.AddWithValue("$n", name);
+            cmd.Parameters.AddWithValue("$h", hash);
+            cmd.Parameters.AddWithValue("$p", prefix);
+            cmd.Parameters.AddWithValue("$c", createdAt);
+            cmd.Parameters.AddWithValue("$l", (object?)lastUsedAt ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+    }
+
     public void EnsureInitialized()
     {
-        if (_initialized && File.Exists(_storage.DbPath))
+        var currentDb = _storage.DbPath;
+        if (string.Equals(_initializedDbPath, currentDb, StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(currentDb))
+        {
             return;
+        }
 
         lock (_initLock)
         {
-            if (_initialized && File.Exists(_storage.DbPath))
+            currentDb = _storage.DbPath;
+            if (string.Equals(_initializedDbPath, currentDb, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(currentDb))
+            {
                 return;
+            }
 
             _storage.EnsureSubdirectories();
 
-            using var conn = new SqliteConnection($"Data Source={_storage.DbPath};Mode=ReadWriteCreate;Cache=Shared");
+            using var conn = new SqliteConnection($"Data Source={currentDb};Mode=ReadWriteCreate;Cache=Shared");
             conn.Open();
 
             using var cmd = conn.CreateCommand();
@@ -116,7 +209,7 @@ public sealed class UpAnhDb
                 """;
             idxCmd.ExecuteNonQuery();
 
-            _initialized = true;
+            _initializedDbPath = currentDb;
         }
     }
 

@@ -2,6 +2,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using QRCoder;
+using UpAnh.Server.Data;
 using UpAnh.Server.Services;
 
 namespace UpAnh.Server.Endpoints;
@@ -9,6 +10,7 @@ namespace UpAnh.Server.Endpoints;
 public sealed record CreateTokenRequest(string Name);
 public sealed record PairingQrRequest(string ServerUrl, string? DeviceName);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
+public sealed record SwitchVaultRequest(string VaultPath, bool CopyAuth = true);
 
 internal sealed record NetworkInfoResult(
     string RecommendedUrl,
@@ -23,10 +25,58 @@ public static class AdminEndpoints
 {
     public static void MapAdminEndpoints(this WebApplication app)
     {
-        app.MapGet("/api/admin/network-info", (HttpContext ctx, StorageGuard storage, AuthService auth) =>
+        app.MapGet("/api/admin/drives", (HttpContext ctx, StorageGuard storage, AuthService auth) =>
         {
-            if (!storage.EnsureOnline())
-                return Results.Json(new { error = "Storage offline: vault marker missing" }, statusCode: 503);
+            if (!auth.IsAdmin(ctx))
+                return Results.Unauthorized();
+
+            return Results.Ok(new
+            {
+                currentVaultPath = storage.VaultPath,
+                storageOnline = storage.IsOnline(),
+                drives = storage.ListDrives()
+            });
+        });
+
+        app.MapPost("/api/admin/vault", (SwitchVaultRequest req, HttpContext ctx, StorageGuard storage, UpAnhDb db, AuthService auth) =>
+        {
+            if (!auth.IsAdmin(ctx))
+                return Results.Unauthorized();
+
+            var oldDbPath = storage.IsOnline() ? storage.DbPath : null;
+            try
+            {
+                storage.SwitchVaultPath(req.VaultPath ?? string.Empty);
+                db.ResetForVaultSwitch();
+                db.EnsureInitialized();
+                if (req.CopyAuth && !string.IsNullOrEmpty(oldDbPath))
+                {
+                    db.CopyAuthTablesFrom(oldDbPath);
+                }
+                auth.SetSessionCookie(ctx);
+                return Results.Ok(new
+                {
+                    ok = true,
+                    vaultPath = storage.VaultPath,
+                    storageOnline = storage.IsOnline()
+                });
+            }
+            catch (UnauthorizedAccessException)
+            {
+                var target = (req.VaultPath ?? string.Empty).Trim();
+                return Results.Json(new
+                {
+                    error = $"IIS chưa có quyền ghi vào \"{target}\". Nếu bạn dùng thư mục ngoài quyền mặc định, hãy mở PowerShell (Admin) chạy: icacls \"{target}\" /grant \"IIS AppPool\\UPANH:(OI)(CI)M\" /T"
+                }, statusCode: 403);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        app.MapGet("/api/admin/network-info", (HttpContext ctx, AuthService auth) =>
+        {
             if (!auth.IsAdmin(ctx))
                 return Results.Unauthorized();
 

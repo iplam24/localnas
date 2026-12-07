@@ -15,6 +15,7 @@ public sealed class AuthService
     private readonly UpAnhDb _db;
     private readonly StorageGuard _storage;
     private readonly UpAnhOptions _options;
+    private readonly byte[] _offlineFallbackSecret = RandomNumberGenerator.GetBytes(32);
 
     public AuthService(UpAnhDb db, StorageGuard storage, IOptions<UpAnhOptions> options)
     {
@@ -25,6 +26,13 @@ public sealed class AuthService
 
     public bool VerifyAdminPassword(string password)
     {
+        if (!_storage.IsOnline())
+        {
+            return CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(password ?? string.Empty),
+                Encoding.UTF8.GetBytes(_options.InitialAdminPassword));
+        }
+
         using var conn = _db.OpenConnection();
         var stored = GetOrInitSetting(conn, AdminPasswordHashKey, () => HashPassword(_options.InitialAdminPassword));
         return VerifyPasswordHash(password, stored);
@@ -47,9 +55,17 @@ public sealed class AuthService
 
     public string CreateSessionCookieValue()
     {
-        using var conn = _db.OpenConnection();
-        var secretHex = GetOrInitSetting(conn, CookieSigningSecretKey, GenerateRandomHexSecret);
-        var secretBytes = Convert.FromHexString(secretHex);
+        byte[] secretBytes;
+        if (_storage.IsOnline())
+        {
+            using var conn = _db.OpenConnection();
+            var secretHex = GetOrInitSetting(conn, CookieSigningSecretKey, GenerateRandomHexSecret);
+            secretBytes = Convert.FromHexString(secretHex);
+        }
+        else
+        {
+            secretBytes = _offlineFallbackSecret;
+        }
 
         var expiry = DateTimeOffset.UtcNow.AddDays(30).ToUnixTimeSeconds();
         var payload = expiry.ToString();
@@ -77,9 +93,6 @@ public sealed class AuthService
 
     public bool IsAdmin(HttpContext ctx)
     {
-        if (!_storage.IsOnline())
-            return false;
-
         if (!ctx.Request.Cookies.TryGetValue(SessionCookieName, out var cookieVal) || string.IsNullOrEmpty(cookieVal))
             return false;
 
@@ -90,15 +103,26 @@ public sealed class AuthService
         if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expiryUnix)
             return false;
 
-        using var conn = _db.OpenConnection();
-        var secretHex = GetSetting(conn, CookieSigningSecretKey);
-        if (string.IsNullOrEmpty(secretHex))
-            return false;
+        if (_storage.IsOnline())
+        {
+            using var conn = _db.OpenConnection();
+            var secretHex = GetSetting(conn, CookieSigningSecretKey);
+            if (!string.IsNullOrEmpty(secretHex))
+            {
+                var expectedDbSig = ComputeHmac(Convert.FromHexString(secretHex), parts[0]);
+                if (CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(parts[1]),
+                    Encoding.UTF8.GetBytes(expectedDbSig)))
+                {
+                    return true;
+                }
+            }
+        }
 
-        var expectedSig = ComputeHmac(Convert.FromHexString(secretHex), parts[0]);
+        var expectedOfflineSig = ComputeHmac(_offlineFallbackSecret, parts[0]);
         return CryptographicOperations.FixedTimeEquals(
             Encoding.UTF8.GetBytes(parts[1]),
-            Encoding.UTF8.GetBytes(expectedSig));
+            Encoding.UTF8.GetBytes(expectedOfflineSig));
     }
 
     public bool IsAuthorized(HttpContext ctx)

@@ -19,7 +19,7 @@
         </div>
       </div>
       <div id="login-offline-alert" class="alert alert-danger hidden">
-        Ổ cứng lưu trữ đang offline (không tìm thấy file đánh dấu <code>.upanh-vault</code>). Hãy kiểm tra lại kết nối ổ cứng!
+        Ổ cứng lưu trữ hiện đang offline hoặc chưa thiết lập. Hãy đăng nhập để chọn ổ đĩa trực tiếp trong trang <strong>Quản trị &amp; QR</strong>!
       </div>
       <form id="login-form">
         <label for="login-password">Mật khẩu quản trị</label>
@@ -97,6 +97,29 @@
     <!-- Admin Tab -->
     <main id="tab-admin" class="main-content hidden">
       <div class="admin-grid">
+        <!-- Drive & Storage Picker -->
+        <section class="card card-wide">
+          <div class="card-head-row">
+            <div>
+              <h2>Chọn ổ cứng &amp; Thư mục lưu trữ</h2>
+              <p class="muted" style="margin:0">Bấm chọn 1 ổ đĩa bên dưới (hoặc nhập đường dẫn thư mục riêng) rồi nhấn Áp dụng — không cần sửa file config hay chạy PowerShell.</p>
+            </div>
+            <button id="refresh-drives-btn" class="btn btn-ghost btn-sm" type="button">Quét lại ổ đĩa</button>
+          </div>
+          <div id="drives-list" class="drives-grid"></div>
+          <form id="vault-form" class="vault-form">
+            <div class="vault-input-row">
+              <input id="vault-path-input" type="text" required placeholder="Ví dụ: E:\UpAnhVault" />
+              <button type="submit" id="vault-save-btn" class="btn btn-primary">Áp dụng ổ lưu trữ này</button>
+            </div>
+            <label class="checkbox-row">
+              <input id="vault-copy-auth" type="checkbox" checked />
+              <span>Giữ nguyên mật khẩu &amp; thiết bị đã ghép nối khi chuyển sang ổ mới</span>
+            </label>
+            <p id="vault-msg" class="small-msg"></p>
+          </form>
+        </section>
+
         <!-- Storage & Server Stats -->
         <section class="card">
           <h2>Trạng thái ổ cứng &amp; Server</h2>
