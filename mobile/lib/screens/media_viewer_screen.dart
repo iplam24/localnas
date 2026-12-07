@@ -1,0 +1,625 @@
+import 'dart:io';
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:video_player/video_player.dart';
+
+import '../models/app_config.dart';
+import '../models/media_item.dart';
+import '../services/api_client.dart';
+import '../theme/app_theme.dart';
+
+class MediaViewerScreen extends StatefulWidget {
+  final AppConfig config;
+  final List<MediaItemModel> items;
+  final int initialIndex;
+  final bool isTrashMode;
+
+  const MediaViewerScreen({
+    super.key,
+    required this.config,
+    required this.items,
+    required this.initialIndex,
+    this.isTrashMode = false,
+  });
+
+  @override
+  State<MediaViewerScreen> createState() => _MediaViewerScreenState();
+}
+
+class _MediaViewerScreenState extends State<MediaViewerScreen> {
+  late final PageController _pageCtrl;
+  late final ApiClient _api;
+  late List<MediaItemModel> _items;
+  late int _currentIndex;
+  bool _showOverlay = true;
+  bool _busy = false;
+  bool _changed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _items = List.of(widget.items);
+    _currentIndex = widget.initialIndex.clamp(0, _items.length - 1);
+    _pageCtrl = PageController(initialPage: _currentIndex);
+    _api = ApiClient(
+      baseUrl: widget.config.serverUrl,
+      token: widget.config.deviceToken,
+    );
+  }
+
+  @override
+  void dispose() {
+    _pageCtrl.dispose();
+    _api.close();
+    super.dispose();
+  }
+
+  MediaItemModel get _current => _items[_currentIndex];
+
+  Future<void> _toggleFavorite() async {
+    final item = _current;
+    final nextFav = !item.isFavorite;
+    setState(() {
+      _items[_currentIndex] = item.copyWith(isFavorite: nextFav);
+      _changed = true;
+    });
+    final ok = await _api.setFavorite(item.id, nextFav);
+    if (!ok && mounted) {
+      setState(() => _items[_currentIndex] = item);
+    }
+  }
+
+  Future<void> _saveToPhone() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    File? tmp;
+    try {
+      final item = _current;
+      tmp = await _api.downloadToTempFile(item.id, item.fileName);
+      if (item.isVideo) {
+        await PhotoManager.editor.saveVideo(tmp, title: item.fileName);
+      } else {
+        await PhotoManager.editor.saveImageWithPath(
+          tmp.path,
+          title: item.fileName,
+        );
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã lưu "${item.fileName}" vào máy.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi tải về: $e')),
+        );
+      }
+    } finally {
+      if (tmp != null && await tmp.exists()) {
+        await tmp.delete();
+      }
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _shareCurrent() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final item = _current;
+      final tmp = await _api.downloadToTempFile(item.id, item.fileName);
+      await SharePlus.instance.share(
+        ShareParams(files: [XFile(tmp.path)], text: item.fileName),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi chia sẻ: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restoreCurrent() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final id = _current.id;
+      await _api.batchRestore([id]);
+      _changed = true;
+      _removeCurrentFromList('Đã khôi phục khỏi thùng rác.');
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi khôi phục: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteCurrent() async {
+    final item = _current;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(widget.isTrashMode ? 'Xóa vĩnh viễn?' : 'Chuyển vào thùng rác?'),
+        content: Text(
+          widget.isTrashMode
+              ? 'Xóa vĩnh viễn "${item.fileName}" khỏi ổ cứng PC? Hành động này không thể hoàn tác.'
+              : 'Chuyển "${item.fileName}" vào Thùng rác trên ổ cứng PC?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.danger),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(widget.isTrashMode ? 'Xóa hẳn' : 'Xóa'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    setState(() => _busy = true);
+    try {
+      await _api.deleteMedia(item.id, permanent: widget.isTrashMode);
+      _changed = true;
+      _removeCurrentFromList(
+        widget.isTrashMode ? 'Đã xóa vĩnh viễn.' : 'Đã chuyển vào thùng rác.',
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Lỗi xóa: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _removeCurrentFromList(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    if (_items.length <= 1) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _items.removeAt(_currentIndex);
+      if (_currentIndex >= _items.length) {
+        _currentIndex = _items.length - 1;
+      }
+    });
+  }
+
+  void _showInfoSheet() {
+    final item = _current;
+    final dt = DateTime.tryParse(item.takenAt)?.toLocal();
+    final dateStr = dt != null
+        ? DateFormat('dd/MM/yyyy HH:mm:ss').format(dt)
+        : item.takenAt;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Thông tin chi tiết',
+                style: Theme.of(ctx).textTheme.titleMedium),
+            const SizedBox(height: 12),
+            _infoRow('Tên file', item.fileName),
+            _infoRow('Ngày chụp', dateStr),
+            _infoRow('Dung lượng', _formatBytes(item.fileSize)),
+            if (item.width != null && item.height != null)
+              _infoRow('Kích thước', '${item.width} × ${item.height}'),
+            if (item.albumName != null && item.albumName!.isNotEmpty)
+              _infoRow('Album', item.albumName!),
+            if (item.deviceName != null && item.deviceName!.isNotEmpty)
+              _infoRow('Thiết bị', item.deviceName!),
+            _infoRow('Lưu trên PC', item.relativePath),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _infoRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 100,
+            child: Text(label, style: const TextStyle(color: Colors.grey)),
+          ),
+          Expanded(child: Text(value)),
+        ],
+      ),
+    );
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    var v = bytes.toDouble();
+    int i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return '${v.toStringAsFixed(i >= 2 ? 2 : 0)} ${units[i]}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) Navigator.of(context).pop(_changed);
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          children: [
+            PageView.builder(
+              controller: _pageCtrl,
+              itemCount: _items.length,
+              onPageChanged: (i) => setState(() => _currentIndex = i),
+              itemBuilder: (ctx, i) {
+                final item = _items[i];
+                return GestureDetector(
+                  onTap: () => setState(() => _showOverlay = !_showOverlay),
+                  child: item.isVideo
+                      ? _CloudVideoPlayer(
+                          url: _api.fileUrl(item.id),
+                          headers: _api.authHeaders,
+                        )
+                      : InteractiveViewer(
+                          minScale: 1,
+                          maxScale: 4,
+                          child: Center(
+                            child: CachedNetworkImage(
+                              imageUrl: _api.fileUrl(item.id),
+                              httpHeaders: _api.authHeaders,
+                              fit: BoxFit.contain,
+                              placeholder: (_, _) => item.thumbPath != null
+                                  ? CachedNetworkImage(
+                                      imageUrl: _api.thumbUrl(item.id),
+                                      httpHeaders: _api.authHeaders,
+                                      fit: BoxFit.contain,
+                                    )
+                                  : const CircularProgressIndicator(),
+                              errorWidget: (_, _, _) => const Icon(
+                                Icons.broken_image,
+                                color: Colors.white54,
+                                size: 48,
+                              ),
+                            ),
+                          ),
+                        ),
+                );
+              },
+            ),
+
+            // Top bar
+            if (_showOverlay)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Colors.black.withValues(alpha: 0.78),
+                        Colors.transparent,
+                      ],
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                    ),
+                  ),
+                  child: SafeArea(
+                    bottom: false,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 6),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            onPressed: () =>
+                                Navigator.of(context).pop(_changed),
+                            icon: const Icon(Icons.arrow_back,
+                                color: Colors.white),
+                          ),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _current.fileName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                Text(
+                                  '${_currentIndex + 1} / ${_items.length} • ${_formatBytes(_current.fileSize)}',
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: _showInfoSheet,
+                            icon: const Icon(Icons.info_outline,
+                                color: Colors.white),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+            // Bottom Glass Action Bar
+            if (_showOverlay)
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 18,
+                child: SafeArea(
+                  top: false,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surface.withValues(alpha: 0.9),
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.12),
+                      ),
+                    ),
+                    child: _busy
+                        ? const Padding(
+                            padding: EdgeInsets.all(10),
+                            child: Center(
+                              child: SizedBox(
+                                width: 22,
+                                height: 22,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                            ),
+                          )
+                        : Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceAround,
+                            children: widget.isTrashMode
+                                ? [
+                                    _ActionBtn(
+                                      icon: Icons.restore_from_trash,
+                                      label: 'Khôi phục',
+                                      color: AppTheme.cyan,
+                                      onTap: _restoreCurrent,
+                                    ),
+                                    _ActionBtn(
+                                      icon: Icons.delete_forever,
+                                      label: 'Xóa vĩnh viễn',
+                                      color: AppTheme.danger,
+                                      onTap: _deleteCurrent,
+                                    ),
+                                  ]
+                                : [
+                                    _ActionBtn(
+                                      icon: _current.isFavorite
+                                          ? Icons.favorite
+                                          : Icons.favorite_border,
+                                      label: 'Thích',
+                                      color: _current.isFavorite
+                                          ? Colors.pinkAccent
+                                          : Colors.white,
+                                      onTap: _toggleFavorite,
+                                    ),
+                                    _ActionBtn(
+                                      icon: Icons.download_rounded,
+                                      label: 'Lưu về máy',
+                                      color: Colors.white,
+                                      onTap: _saveToPhone,
+                                    ),
+                                    _ActionBtn(
+                                      icon: Icons.share_rounded,
+                                      label: 'Chia sẻ',
+                                      color: Colors.white,
+                                      onTap: _shareCurrent,
+                                    ),
+                                    _ActionBtn(
+                                      icon: Icons.delete_outline,
+                                      label: 'Xóa',
+                                      color: AppTheme.danger,
+                                      onTap: _deleteCurrent,
+                                    ),
+                                  ],
+                          ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionBtn extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _ActionBtn({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: color, size: 22),
+            const SizedBox(height: 2),
+            Text(label, style: TextStyle(color: color, fontSize: 11)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CloudVideoPlayer extends StatefulWidget {
+  final String url;
+  final Map<String, String> headers;
+
+  const _CloudVideoPlayer({required this.url, required this.headers});
+
+  @override
+  State<_CloudVideoPlayer> createState() => _CloudVideoPlayerState();
+}
+
+class _CloudVideoPlayerState extends State<_CloudVideoPlayer> {
+  late VideoPlayerController _controller;
+  bool _ready = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.networkUrl(
+      Uri.parse(widget.url),
+      httpHeaders: widget.headers,
+    );
+    _controller.initialize().then((_) {
+      if (!mounted) return;
+      setState(() => _ready = true);
+      _controller.play();
+    }).catchError((Object e) {
+      if (mounted) setState(() => _error = e.toString());
+    });
+    _controller.addListener(() {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null) {
+      return Center(
+        child: Text('Không phát được video: $_error',
+            style: const TextStyle(color: Colors.white70)),
+      );
+    }
+    if (!_ready) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final dur = _controller.value.duration;
+    final pos = _controller.value.position;
+
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        AspectRatio(
+          aspectRatio: _controller.value.aspectRatio == 0
+              ? 16 / 9
+              : _controller.value.aspectRatio,
+          child: VideoPlayer(_controller),
+        ),
+        GestureDetector(
+          onTap: () {
+            _controller.value.isPlaying
+                ? _controller.pause()
+                : _controller.play();
+          },
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.45),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              _controller.value.isPlaying ? Icons.pause : Icons.play_arrow,
+              color: Colors.white,
+              size: 40,
+            ),
+          ),
+        ),
+        Positioned(
+          left: 16,
+          right: 16,
+          bottom: 96,
+          child: Row(
+            children: [
+              Text(_fmt(pos),
+                  style: const TextStyle(color: Colors.white, fontSize: 12)),
+              Expanded(
+                child: Slider(
+                  value: pos.inMilliseconds
+                      .clamp(0, dur.inMilliseconds > 0 ? dur.inMilliseconds : 1)
+                      .toDouble(),
+                  max: (dur.inMilliseconds > 0 ? dur.inMilliseconds : 1)
+                      .toDouble(),
+                  onChanged: (v) =>
+                      _controller.seekTo(Duration(milliseconds: v.round())),
+                ),
+              ),
+              Text(_fmt(dur),
+                  style: const TextStyle(color: Colors.white, fontSize: 12)),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}

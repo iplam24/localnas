@@ -1,0 +1,995 @@
+import 'dart:io';
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:share_plus/share_plus.dart';
+
+import '../models/app_config.dart';
+import '../models/media_item.dart';
+import '../services/api_client.dart';
+import '../theme/app_theme.dart';
+import 'media_viewer_screen.dart';
+
+enum _GalleryFilter { all, image, video, favorite, trash }
+
+class GalleryScreen extends StatefulWidget {
+  final AppConfig config;
+  final VoidCallback onGoToSettings;
+
+  const GalleryScreen({
+    super.key,
+    required this.config,
+    required this.onGoToSettings,
+  });
+
+  @override
+  State<GalleryScreen> createState() => _GalleryScreenState();
+}
+
+class _GalleryScreenState extends State<GalleryScreen> {
+  final ScrollController _scrollCtrl = ScrollController();
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  ApiClient? _api;
+  _GalleryFilter _filter = _GalleryFilter.all;
+  String? _selectedAlbum;
+  String _searchQuery = '';
+  bool _showSearch = false;
+
+  List<MediaItemModel> _items = [];
+  List<CloudAlbumCount> _albums = [];
+  MemoriesResult? _memories;
+  String? _nextCursor;
+  bool _loading = false;
+  bool _loadingMore = false;
+  String? _error;
+
+  bool _selectMode = false;
+  final Set<int> _selectedIds = {};
+  bool _batchBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _initApi();
+    _scrollCtrl.addListener(_onScroll);
+    _loadInitial();
+  }
+
+  @override
+  void didUpdateWidget(covariant GalleryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.config.serverUrl != widget.config.serverUrl ||
+        oldWidget.config.deviceToken != widget.config.deviceToken) {
+      _initApi();
+      _loadInitial();
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    _searchCtrl.dispose();
+    _api?.close();
+    super.dispose();
+  }
+
+  void _initApi() {
+    _api?.close();
+    if (widget.config.isConfigured) {
+      _api = ApiClient(
+        baseUrl: widget.config.serverUrl,
+        token: widget.config.deviceToken,
+      );
+    } else {
+      _api = null;
+    }
+  }
+
+  void _onScroll() {
+    if (_scrollCtrl.position.pixels >=
+            _scrollCtrl.position.maxScrollExtent - 400 &&
+        !_loadingMore &&
+        _nextCursor != null) {
+      _loadMore();
+    }
+  }
+
+  Future<void> _loadInitial() async {
+    if (_api == null) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _selectedIds.clear();
+      _selectMode = false;
+    });
+
+    try {
+      final typeParam = _filter == _GalleryFilter.image
+          ? 'image'
+          : _filter == _GalleryFilter.video
+              ? 'video'
+              : null;
+      final results = await Future.wait([
+        _api!.fetchMedia(
+          type: typeParam,
+          album: _selectedAlbum,
+          search: _searchQuery.isEmpty ? null : _searchQuery,
+          favorite: _filter == _GalleryFilter.favorite,
+          trash: _filter == _GalleryFilter.trash,
+          limit: 60,
+        ),
+        _api!.fetchAlbums(),
+        if (_filter == _GalleryFilter.all &&
+            _selectedAlbum == null &&
+            _searchQuery.isEmpty)
+          _api!.fetchMemories()
+        else
+          Future.value(null),
+      ]);
+
+      final page = results[0] as MediaPageResult;
+      final albums = results[1] as List<CloudAlbumCount>;
+      final memories = results[2] as MemoriesResult?;
+
+      if (mounted) {
+        setState(() {
+          _items = page.items;
+          _nextCursor = page.nextCursor;
+          _albums = albums;
+          if (memories != null) _memories = memories;
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = e.toString();
+        });
+      }
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_api == null || _nextCursor == null || _loadingMore) return;
+    setState(() => _loadingMore = true);
+    try {
+      final typeParam = _filter == _GalleryFilter.image
+          ? 'image'
+          : _filter == _GalleryFilter.video
+              ? 'video'
+              : null;
+      final page = await _api!.fetchMedia(
+        cursor: _nextCursor,
+        type: typeParam,
+        album: _selectedAlbum,
+        search: _searchQuery.isEmpty ? null : _searchQuery,
+        favorite: _filter == _GalleryFilter.favorite,
+        trash: _filter == _GalleryFilter.trash,
+        limit: 60,
+      );
+      if (mounted) {
+        setState(() {
+          _items.addAll(page.items);
+          _nextCursor = page.nextCursor;
+          _loadingMore = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  void _toggleSelect(int id) {
+    setState(() {
+      if (_selectedIds.contains(id)) {
+        _selectedIds.remove(id);
+        if (_selectedIds.isEmpty) _selectMode = false;
+      } else {
+        _selectedIds.add(id);
+      }
+    });
+  }
+
+  Future<void> _openViewer(List<MediaItemModel> source, int index) async {
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => MediaViewerScreen(
+          config: widget.config,
+          items: source,
+          initialIndex: index,
+          isTrashMode: _filter == _GalleryFilter.trash,
+        ),
+      ),
+    );
+    if (changed == true) {
+      _loadInitial();
+    }
+  }
+
+  Future<void> _batchFavorite() async {
+    if (_api == null || _selectedIds.isEmpty) return;
+    setState(() => _batchBusy = true);
+    try {
+      for (final id in _selectedIds) {
+        await _api!.setFavorite(id, true);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã thêm ${_selectedIds.length} mục vào Yêu thích.')),
+        );
+      }
+      await _loadInitial();
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  Future<void> _batchDownload() async {
+    if (_api == null || _selectedIds.isEmpty) return;
+    setState(() => _batchBusy = true);
+    int saved = 0;
+    try {
+      final targets = _items.where((e) => _selectedIds.contains(e.id)).toList();
+      for (final item in targets) {
+        File? tmp;
+        try {
+          tmp = await _api!.downloadToTempFile(item.id, item.fileName);
+          if (item.isVideo) {
+            await PhotoManager.editor.saveVideo(tmp, title: item.fileName);
+          } else {
+            await PhotoManager.editor
+                .saveImageWithPath(tmp.path, title: item.fileName);
+          }
+          saved++;
+        } finally {
+          if (tmp != null && await tmp.exists()) await tmp.delete();
+        }
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã lưu $saved mục về máy.')),
+        );
+        setState(() {
+          _selectMode = false;
+          _selectedIds.clear();
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  Future<void> _batchShare() async {
+    if (_api == null || _selectedIds.isEmpty) return;
+    setState(() => _batchBusy = true);
+    try {
+      final targets =
+          _items.where((e) => _selectedIds.contains(e.id)).take(10).toList();
+      final files = <XFile>[];
+      for (final item in targets) {
+        final tmp = await _api!.downloadToTempFile(item.id, item.fileName);
+        files.add(XFile(tmp.path));
+      }
+      if (files.isNotEmpty) {
+        await SharePlus.instance.share(ShareParams(files: files));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Lỗi chia sẻ: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  Future<void> _batchDelete({required bool permanent}) async {
+    if (_api == null || _selectedIds.isEmpty) return;
+    final count = _selectedIds.length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(permanent ? 'Xóa vĩnh viễn $count mục?' : 'Xóa $count mục?'),
+        content: Text(
+          permanent
+              ? 'File gốc trên ổ cứng PC sẽ bị xóa vĩnh viễn.'
+              : 'Các mục đã chọn sẽ chuyển vào Thùng rác trên PC.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.danger),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Xác nhận'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    setState(() => _batchBusy = true);
+    try {
+      await _api!.batchDelete(_selectedIds.toList(), permanent: permanent);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã xử lý $count mục.')),
+        );
+      }
+      await _loadInitial();
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  Future<void> _batchRestore() async {
+    if (_api == null || _selectedIds.isEmpty) return;
+    setState(() => _batchBusy = true);
+    try {
+      final count = await _api!.batchRestore(_selectedIds.toList());
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã khôi phục $count mục.')),
+        );
+      }
+      await _loadInitial();
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  Future<void> _emptyTrash() async {
+    if (_api == null) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Dọn sạch thùng rác?'),
+        content: const Text(
+            'Xóa vĩnh viễn tất cả ảnh/video trong Thùng rác khỏi ổ cứng PC?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.danger),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Dọn sạch'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    setState(() => _batchBusy = true);
+    try {
+      final count = await _api!.emptyTrash();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã dọn sạch $count mục khỏi ổ cứng.')),
+        );
+      }
+      await _loadInitial();
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  String _formatDayLabel(String iso) {
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return 'Không rõ ngày';
+    final now = DateTime.now();
+    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+      return 'Hôm nay';
+    }
+    return DateFormat('dd/MM/yyyy').format(dt);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.config.isConfigured) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(24),
+                child: Image.asset('assets/logo.png', width: 88, height: 88),
+              ),
+              const SizedBox(height: 16),
+              const Text(
+                'Chào mừng đến UpAnh Cloud',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Quét mã QR từ PC để xem toàn bộ ảnh/video trên ổ cứng và bật đồng bộ tự động.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.grey),
+              ),
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                onPressed: widget.onGoToSettings,
+                icon: const Icon(Icons.qr_code_scanner),
+                label: const Text('Kết nối với máy tính PC'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: _selectMode
+          ? AppBar(
+              leading: IconButton(
+                onPressed: () => setState(() {
+                  _selectMode = false;
+                  _selectedIds.clear();
+                }),
+                icon: const Icon(Icons.close),
+              ),
+              title: Text('Đã chọn ${_selectedIds.length}'),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    setState(() {
+                      if (_selectedIds.length == _items.length) {
+                        _selectedIds.clear();
+                      } else {
+                        _selectedIds.addAll(_items.map((e) => e.id));
+                      }
+                    });
+                  },
+                  child: Text(
+                    _selectedIds.length == _items.length
+                        ? 'Bỏ hết'
+                        : 'Chọn hết',
+                  ),
+                ),
+              ],
+            )
+          : AppBar(
+              title: _showSearch
+                  ? TextField(
+                      controller: _searchCtrl,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        hintText: 'Tìm theo tên file...',
+                        border: InputBorder.none,
+                      ),
+                      onSubmitted: (v) {
+                        _searchQuery = v.trim();
+                        _loadInitial();
+                      },
+                    )
+                  : Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: Image.asset('assets/logo.png',
+                              width: 32, height: 32),
+                        ),
+                        const SizedBox(width: 10),
+                        const Text('Thư viện Cloud',
+                            style: TextStyle(fontWeight: FontWeight.w700)),
+                      ],
+                    ),
+              actions: [
+                IconButton(
+                  icon: Icon(_showSearch ? Icons.close : Icons.search),
+                  onPressed: () {
+                    setState(() {
+                      if (_showSearch) {
+                        _showSearch = false;
+                        _searchCtrl.clear();
+                        if (_searchQuery.isNotEmpty) {
+                          _searchQuery = '';
+                          _loadInitial();
+                        }
+                      } else {
+                        _showSearch = true;
+                      }
+                    });
+                  },
+                ),
+                if (_items.isNotEmpty)
+                  TextButton(
+                    onPressed: () => setState(() => _selectMode = true),
+                    child: const Text('Chọn'),
+                  ),
+              ],
+            ),
+      body: Stack(
+        children: [
+          Column(
+            children: [
+              // Filter Chips Bar
+              SizedBox(
+                height: 46,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  children: [
+                    _buildFilterChip('Tất cả', _GalleryFilter.all),
+                    _buildFilterChip('Ảnh', _GalleryFilter.image),
+                    _buildFilterChip('Video', _GalleryFilter.video),
+                    _buildFilterChip('❤️ Yêu thích', _GalleryFilter.favorite),
+                    _buildFilterChip('🗑️ Thùng rác', _GalleryFilter.trash),
+                    if (_albums.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: ActionChip(
+                          avatar: const Icon(Icons.folder_outlined, size: 16),
+                          label: Text(_selectedAlbum ?? 'Album'),
+                          onPressed: _pickAlbumSheet,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (_filter == _GalleryFilter.trash && _items.isNotEmpty)
+                Container(
+                  margin:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: AppTheme.danger.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                        color: AppTheme.danger.withValues(alpha: 0.35)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Ảnh trong thùng rác vẫn nằm trên ổ cứng tới khi bạn dọn sạch.',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _batchBusy ? null : _emptyTrash,
+                        child: const Text('Dọn sạch',
+                            style: TextStyle(color: AppTheme.danger)),
+                      ),
+                    ],
+                  ),
+                ),
+
+              // Content
+              Expanded(
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator())
+                    : _error != null
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(_error!, textAlign: TextAlign.center),
+                                  const SizedBox(height: 12),
+                                  FilledButton(
+                                    onPressed: _loadInitial,
+                                    child: const Text('Thử lại'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : _items.isEmpty
+                            ? RefreshIndicator(
+                                onRefresh: _loadInitial,
+                                child: ListView(
+                                  children: [
+                                    SizedBox(
+                                      height: 300,
+                                      child: Center(
+                                        child: Text(
+                                          _filter == _GalleryFilter.trash
+                                              ? 'Thùng rác đang trống.'
+                                              : 'Chưa có ảnh/video nào khớp bộ lọc.',
+                                          style: const TextStyle(
+                                              color: Colors.grey),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : RefreshIndicator(
+                                onRefresh: _loadInitial,
+                                child: _buildTimeline(),
+                              ),
+              ),
+            ],
+          ),
+
+          // Multi-select bottom action bar
+          if (_selectMode && _selectedIds.isNotEmpty)
+            Positioned(
+              left: 14,
+              right: 14,
+              bottom: 12,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: AppTheme.surface2,
+                  borderRadius: BorderRadius.circular(20),
+                  border:
+                      Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.5),
+                      blurRadius: 16,
+                    ),
+                  ],
+                ),
+                child: _batchBusy
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(8),
+                          child: SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                      )
+                    : Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: _filter == _GalleryFilter.trash
+                            ? [
+                                _BottomSelectAction(
+                                  icon: Icons.restore_from_trash,
+                                  label: 'Khôi phục',
+                                  color: AppTheme.cyan,
+                                  onTap: _batchRestore,
+                                ),
+                                _BottomSelectAction(
+                                  icon: Icons.delete_forever,
+                                  label: 'Xóa vĩnh viễn',
+                                  color: AppTheme.danger,
+                                  onTap: () => _batchDelete(permanent: true),
+                                ),
+                              ]
+                            : [
+                                _BottomSelectAction(
+                                  icon: Icons.favorite,
+                                  label: 'Thích',
+                                  color: Colors.pinkAccent,
+                                  onTap: _batchFavorite,
+                                ),
+                                _BottomSelectAction(
+                                  icon: Icons.download_rounded,
+                                  label: 'Lưu máy',
+                                  color: Colors.white,
+                                  onTap: _batchDownload,
+                                ),
+                                _BottomSelectAction(
+                                  icon: Icons.share_rounded,
+                                  label: 'Chia sẻ',
+                                  color: Colors.white,
+                                  onTap: _batchShare,
+                                ),
+                                _BottomSelectAction(
+                                  icon: Icons.delete_outline,
+                                  label: 'Xóa',
+                                  color: AppTheme.danger,
+                                  onTap: () => _batchDelete(permanent: false),
+                                ),
+                              ],
+                      ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFilterChip(String label, _GalleryFilter target) {
+    final selected = _filter == target;
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: ChoiceChip(
+        label: Text(label),
+        selected: selected,
+        onSelected: (_) {
+          setState(() => _filter = target);
+          _loadInitial();
+        },
+      ),
+    );
+  }
+
+  void _pickAlbumSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        children: [
+          ListTile(
+            title: const Text('Tất cả album'),
+            trailing: _selectedAlbum == null ? const Icon(Icons.check) : null,
+            onTap: () {
+              Navigator.pop(ctx);
+              setState(() => _selectedAlbum = null);
+              _loadInitial();
+            },
+          ),
+          ..._albums.map(
+            (a) => ListTile(
+              title: Text(a.name),
+              subtitle: Text('${a.count} mục'),
+              trailing: _selectedAlbum == a.name ? const Icon(Icons.check) : null,
+              onTap: () {
+                Navigator.pop(ctx);
+                setState(() =>
+                    _selectedAlbum = a.name == 'Khác' ? null : a.name);
+                _loadInitial();
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTimeline() {
+    // Group items by day
+    final groups = <String, List<int>>{};
+    for (int i = 0; i < _items.length; i++) {
+      final label = _formatDayLabel(
+        _filter == _GalleryFilter.trash
+            ? (_items[i].deletedAt ?? _items[i].takenAt)
+            : _items[i].takenAt,
+      );
+      groups.putIfAbsent(label, () => []).add(i);
+    }
+    final entries = groups.entries.toList();
+    final showMemories = _filter == _GalleryFilter.all &&
+        _selectedAlbum == null &&
+        _searchQuery.isEmpty &&
+        _memories != null &&
+        _memories!.items.isNotEmpty;
+
+    return CustomScrollView(
+      controller: _scrollCtrl,
+      slivers: [
+        if (showMemories)
+          SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.auto_awesome,
+                          size: 18, color: AppTheme.cyan),
+                      const SizedBox(width: 6),
+                      Text(
+                        _memories!.title,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w700, fontSize: 15),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  height: 118,
+                  child: ListView.builder(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    itemCount: _memories!.items.length,
+                    itemBuilder: (ctx, i) {
+                      final m = _memories!.items[i];
+                      return GestureDetector(
+                        onTap: () => _openViewer(_memories!.items, i),
+                        child: Container(
+                          width: 96,
+                          margin: const EdgeInsets.only(right: 8),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: AppTheme.cyan.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: m.thumbPath != null && _api != null
+                              ? CachedNetworkImage(
+                                  imageUrl: _api!.thumbUrl(m.id),
+                                  httpHeaders: _api!.authHeaders,
+                                  fit: BoxFit.cover,
+                                )
+                              : const Center(child: Icon(Icons.photo)),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        for (final group in entries) ...[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
+              child: Text(
+                group.key,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            sliver: SliverGrid(
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                mainAxisSpacing: 4,
+                crossAxisSpacing: 4,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (ctx, idx) {
+                  final globalIndex = group.value[idx];
+                  final item = _items[globalIndex];
+                  final selected = _selectedIds.contains(item.id);
+                  return GestureDetector(
+                    onTap: () {
+                      if (_selectMode) {
+                        _toggleSelect(item.id);
+                      } else {
+                        _openViewer(_items, globalIndex);
+                      }
+                    },
+                    onLongPress: () {
+                      if (!_selectMode) {
+                        setState(() {
+                          _selectMode = true;
+                          _selectedIds.add(item.id);
+                        });
+                      } else {
+                        _toggleSelect(item.id);
+                      }
+                    },
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: item.thumbPath != null && _api != null
+                              ? CachedNetworkImage(
+                                  imageUrl: _api!.thumbUrl(item.id),
+                                  httpHeaders: _api!.authHeaders,
+                                  fit: BoxFit.cover,
+                                  placeholder: (_, _) => Container(
+                                    color: AppTheme.surface2,
+                                  ),
+                                  errorWidget: (_, _, _) => Container(
+                                    color: AppTheme.surface2,
+                                    child: const Icon(Icons.broken_image,
+                                        size: 22),
+                                  ),
+                                )
+                              : Container(
+                                  color: AppTheme.surface2,
+                                  child: Icon(
+                                    item.isVideo
+                                        ? Icons.videocam
+                                        : Icons.image_outlined,
+                                    color: Colors.white54,
+                                  ),
+                                ),
+                        ),
+                        if (item.isVideo)
+                          Positioned(
+                            top: 5,
+                            right: 5,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 5, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.65),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Icon(Icons.play_arrow,
+                                  size: 14, color: Colors.white),
+                            ),
+                          ),
+                        if (item.isFavorite)
+                          const Positioned(
+                            bottom: 5,
+                            right: 5,
+                            child: Icon(Icons.favorite,
+                                size: 15, color: Colors.pinkAccent),
+                          ),
+                        if (_selectMode)
+                          Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(6),
+                              color: selected
+                                  ? AppTheme.indigo.withValues(alpha: 0.35)
+                                  : Colors.black.withValues(alpha: 0.15),
+                              border: selected
+                                  ? Border.all(color: AppTheme.cyan, width: 2.5)
+                                  : null,
+                            ),
+                            alignment: Alignment.topLeft,
+                            padding: const EdgeInsets.all(6),
+                            child: Icon(
+                              selected
+                                  ? Icons.check_circle
+                                  : Icons.radio_button_unchecked,
+                              color: selected ? AppTheme.cyan : Colors.white70,
+                              size: 20,
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                },
+                childCount: group.value.length,
+              ),
+            ),
+          ),
+        ],
+        if (_loadingMore)
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.all(20),
+              child: Center(child: CircularProgressIndicator()),
+            ),
+          ),
+        const SliverToBoxAdapter(child: SizedBox(height: 84)),
+      ],
+    );
+  }
+}
+
+class _BottomSelectAction extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+
+  const _BottomSelectAction({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: color, size: 22),
+            const SizedBox(height: 2),
+            Text(label, style: TextStyle(color: color, fontSize: 11)),
+          ],
+        ),
+      ),
+    );
+  }
+}

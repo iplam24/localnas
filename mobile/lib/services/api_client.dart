@@ -1,0 +1,358 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:path_provider/path_provider.dart';
+
+import '../models/media_item.dart';
+
+class ServerStats {
+  final bool storageOnline;
+  final String vaultPath;
+  final int driveTotalBytes;
+  final int driveFreeBytes;
+  final int totalPhotos;
+  final int totalVideos;
+  final int totalBytes;
+  final int favoriteCount;
+  final int trashCount;
+  final int trashBytes;
+  final int workingSetBytes;
+
+  const ServerStats({
+    required this.storageOnline,
+    required this.vaultPath,
+    required this.driveTotalBytes,
+    required this.driveFreeBytes,
+    required this.totalPhotos,
+    required this.totalVideos,
+    this.totalBytes = 0,
+    this.favoriteCount = 0,
+    this.trashCount = 0,
+    this.trashBytes = 0,
+    this.workingSetBytes = 0,
+  });
+
+  factory ServerStats.fromJson(Map<String, dynamic> json) {
+    return ServerStats(
+      storageOnline: (json['storageOnline'] as bool?) ?? false,
+      vaultPath: (json['vaultPath'] as String?) ?? '',
+      driveTotalBytes: (json['driveTotalBytes'] as num?)?.toInt() ?? 0,
+      driveFreeBytes: (json['driveFreeBytes'] as num?)?.toInt() ?? 0,
+      totalPhotos: (json['totalPhotos'] as num?)?.toInt() ?? 0,
+      totalVideos: (json['totalVideos'] as num?)?.toInt() ?? 0,
+      totalBytes: (json['totalBytes'] as num?)?.toInt() ?? 0,
+      favoriteCount: (json['favoriteCount'] as num?)?.toInt() ?? 0,
+      trashCount: (json['trashCount'] as num?)?.toInt() ?? 0,
+      trashBytes: (json['trashBytes'] as num?)?.toInt() ?? 0,
+      workingSetBytes: (json['workingSetBytes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class InitUploadResponse {
+  final bool alreadyExists;
+  final String? uploadId;
+  final int offset;
+  final int chunkSize;
+
+  const InitUploadResponse({
+    required this.alreadyExists,
+    required this.uploadId,
+    required this.offset,
+    required this.chunkSize,
+  });
+}
+
+class ChunkConflictException implements Exception {
+  final int expectedOffset;
+  ChunkConflictException(this.expectedOffset);
+}
+
+class ApiClient {
+  final String baseUrl;
+  final String token;
+  final HttpClient _http;
+
+  ApiClient({required String baseUrl, required this.token})
+      : baseUrl = baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
+        _http = HttpClient() {
+    _http.connectionTimeout = const Duration(seconds: 15);
+    _http.idleTimeout = const Duration(seconds: 30);
+  }
+
+  void close() => _http.close(force: true);
+
+  Map<String, String> get authHeaders => {'X-Api-Key': token};
+
+  String thumbUrl(int id) => '$baseUrl/api/media/$id/thumb';
+  String fileUrl(int id) => '$baseUrl/api/media/$id/file';
+
+  Uri _uri(String path) => Uri.parse('$baseUrl$path');
+
+  Future<Map<String, dynamic>> ping() async {
+    final req = await _http.getUrl(_uri('/api/health'));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Health check thất bại (${res.statusCode})');
+    }
+    return jsonDecode(body) as Map<String, dynamic>;
+  }
+
+  Future<ServerStats> getStats() async {
+    final req = await _http.getUrl(_uri('/api/stats'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode == 503) {
+      throw const HttpException('Ổ cứng lưu trữ trên PC đang offline (503).');
+    }
+    if (res.statusCode == 401) {
+      throw const HttpException('Token không hợp lệ hoặc đã bị thu hồi (401).');
+    }
+    if (res.statusCode != 200) {
+      throw HttpException('Lỗi máy chủ (${res.statusCode})');
+    }
+    return ServerStats.fromJson(jsonDecode(body) as Map<String, dynamic>);
+  }
+
+  Future<MediaPageResult> fetchMedia({
+    String? cursor,
+    String? type,
+    String? album,
+    String? search,
+    bool favorite = false,
+    bool trash = false,
+    int limit = 60,
+  }) async {
+    final qp = <String, String>{'limit': '$limit'};
+    if (cursor != null && cursor.isNotEmpty) qp['cursor'] = cursor;
+    if (type != null && type.isNotEmpty) qp['type'] = type;
+    if (album != null && album.isNotEmpty) qp['album'] = album;
+    if (search != null && search.isNotEmpty) qp['search'] = search;
+    if (favorite) qp['favorite'] = '1';
+    if (trash) qp['trash'] = '1';
+
+    final uri = Uri.parse('$baseUrl/api/media').replace(queryParameters: qp);
+    final req = await _http.getUrl(uri);
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Lỗi tải thư viện (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    final list = (map['items'] as List<dynamic>? ?? [])
+        .map((e) => MediaItemModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return MediaPageResult(
+      items: list,
+      nextCursor: map['nextCursor'] as String?,
+    );
+  }
+
+  Future<List<CloudAlbumCount>> fetchAlbums() async {
+    final req = await _http.getUrl(_uri('/api/media/albums'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) return const [];
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['albums'] as List<dynamic>? ?? [])
+        .map((e) {
+          final m = e as Map<String, dynamic>;
+          return CloudAlbumCount(
+            name: (m['name'] as String?) ?? 'Khác',
+            count: (m['count'] as num?)?.toInt() ?? 0,
+          );
+        })
+        .toList();
+  }
+
+  Future<MemoriesResult> fetchMemories() async {
+    final req = await _http.getUrl(_uri('/api/media/memories'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      return const MemoriesResult(kind: 'highlights', title: '', items: []);
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    final items = (map['items'] as List<dynamic>? ?? [])
+        .map((e) => MediaItemModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return MemoriesResult(
+      kind: (map['kind'] as String?) ?? 'highlights',
+      title: (map['title'] as String?) ?? 'Khoảnh khắc nổi bật',
+      items: items,
+    );
+  }
+
+  Future<bool> setFavorite(int id, bool isFavorite) async {
+    final req = await _http.postUrl(_uri('/api/media/$id/favorite'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'isFavorite': isFavorite}));
+    final res = await req.close();
+    await res.drain<void>();
+    return res.statusCode == 200;
+  }
+
+  Future<bool> deleteMedia(int id, {bool permanent = false}) async {
+    final path = permanent ? '/api/media/$id?permanent=1' : '/api/media/$id';
+    final req = await _http.deleteUrl(_uri(path));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    await res.drain<void>();
+    return res.statusCode == 200;
+  }
+
+  Future<int> batchDelete(List<int> ids, {bool permanent = false}) async {
+    if (ids.isEmpty) return 0;
+    final req = await _http.postUrl(_uri('/api/media/batch-delete'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'ids': ids, 'permanent': permanent}));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Batch delete lỗi (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['count'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<int> batchRestore(List<int> ids) async {
+    if (ids.isEmpty) return 0;
+    final req = await _http.postUrl(_uri('/api/media/batch-restore'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'ids': ids}));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Batch restore lỗi (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['count'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<int> emptyTrash() async {
+    final req = await _http.postUrl(_uri('/api/media/trash/empty'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Dọn thùng rác lỗi (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['deletedCount'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<File> downloadToTempFile(int id, String fileName) async {
+    final dir = await getTemporaryDirectory();
+    final safeName = fileName.replaceAll(RegExp(r'[^\w\-.]+'), '_');
+    final outFile = File('${dir.path}/upanh_${id}_$safeName');
+    final req = await _http.getUrl(_uri('/api/media/$id/file'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    if (res.statusCode != 200) {
+      throw HttpException('Tải file thất bại (${res.statusCode})');
+    }
+    final sink = outFile.openWrite();
+    await res.pipe(sink);
+    return outFile;
+  }
+
+  Future<Set<String>> checkHashes(List<String> hashes) async {
+    final req = await _http.postUrl(_uri('/api/sync/check'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'hashes': hashes}));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Check hash lỗi (${res.statusCode}): $body');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    final existing = (map['existing'] as List<dynamic>? ?? [])
+        .map((e) => e.toString().toLowerCase())
+        .toSet();
+    return existing;
+  }
+
+  Future<InitUploadResponse> initUpload({
+    required String sha256,
+    required String fileName,
+    required int fileSize,
+    String? mimeType,
+    String? takenAt,
+    String? albumName,
+    String? deviceName,
+  }) async {
+    final req = await _http.postUrl(_uri('/api/uploads/init'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({
+      'sha256': sha256,
+      'fileName': fileName,
+      'fileSize': fileSize,
+      'mimeType': mimeType,
+      'takenAt': takenAt,
+      'albumName': albumName,
+      'deviceName': deviceName,
+    }));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Init upload lỗi (${res.statusCode}): $body');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return InitUploadResponse(
+      alreadyExists: (map['alreadyExists'] as bool?) ?? false,
+      uploadId: map['uploadId'] as String?,
+      offset: (map['offset'] as num?)?.toInt() ?? 0,
+      chunkSize: (map['chunkSize'] as num?)?.toInt() ?? (8 * 1024 * 1024),
+    );
+  }
+
+  Future<int> uploadChunk(String uploadId, int offset, Uint8List bytes) async {
+    final req = await _http.patchUrl(_uri('/api/uploads/$uploadId'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.set('Upload-Offset', offset.toString());
+    req.headers.contentType = ContentType.binary;
+    req.contentLength = bytes.length;
+    req.add(bytes);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+
+    if (res.statusCode == 409) {
+      final map = jsonDecode(body) as Map<String, dynamic>;
+      final expected = (map['expectedOffset'] as num?)?.toInt() ?? 0;
+      throw ChunkConflictException(expected);
+    }
+    if (res.statusCode != 200) {
+      throw HttpException('Upload chunk lỗi (${res.statusCode}): $body');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['offset'] as num?)?.toInt() ?? (offset + bytes.length);
+  }
+
+  Future<void> completeUpload(String uploadId, {Uint8List? thumbBytes}) async {
+    final req = await _http.postUrl(_uri('/api/uploads/$uploadId/complete'));
+    req.headers.set('X-Api-Key', token);
+    if (thumbBytes != null && thumbBytes.isNotEmpty) {
+      req.headers.contentType = ContentType('image', 'jpeg');
+      req.contentLength = thumbBytes.length;
+      req.add(thumbBytes);
+    } else {
+      req.contentLength = 0;
+    }
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Complete upload lỗi (${res.statusCode}): $body');
+    }
+  }
+}

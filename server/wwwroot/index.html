@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UpAnh — Đám mây ảnh cá nhân</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- Login Overlay -->
+  <div id="login-screen" class="login-screen hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <img src="/favicon.png" class="brand-logo-img" alt="UpAnh Logo" />
+        <div>
+          <h1>UpAnh Cloud</h1>
+          <p class="muted">Lưu trữ ảnh &amp; video trên ổ cứng cá nhân</p>
+        </div>
+      </div>
+      <div id="login-offline-alert" class="alert alert-danger hidden">
+        Ổ cứng lưu trữ đang offline (không tìm thấy file đánh dấu <code>.upanh-vault</code>). Hãy kiểm tra lại kết nối ổ cứng!
+      </div>
+      <form id="login-form">
+        <label for="login-password">Mật khẩu quản trị</label>
+        <input id="login-password" type="password" placeholder="Nhập mật khẩu (mặc định: upanh123)" required autocomplete="current-password" />
+        <p id="login-error" class="error-text hidden"></p>
+        <button type="submit" class="btn btn-primary btn-full">Đăng nhập</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <img src="/favicon.png" class="brand-logo-img sm" alt="UpAnh" />
+        <span class="brand-title">UpAnh</span>
+        <nav class="nav-tabs">
+          <button class="nav-tab active" data-tab="gallery">Thư viện</button>
+          <button class="nav-tab" data-tab="admin">Quản trị &amp; QR</button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <span id="storage-pill" class="pill pill-ok">Ổ cứng: Online</span>
+        <label class="btn btn-primary btn-sm upload-btn" title="Tải ảnh hoặc video từ máy tính">
+          + Tải lên
+          <input id="web-upload-input" type="file" accept="image/*,video/*" multiple hidden />
+        </label>
+        <button id="logout-btn" class="btn btn-ghost btn-sm">Đăng xuất</button>
+      </div>
+    </header>
+
+    <!-- Web Upload Progress Bar -->
+    <div id="upload-banner" class="upload-banner hidden">
+      <div class="upload-banner-inner">
+        <span id="upload-status-text">Đang tải lên...</span>
+        <div class="progress-track">
+          <div id="upload-progress-fill" class="progress-fill" style="width:0%"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Gallery Tab -->
+    <main id="tab-gallery" class="main-content">
+      <div class="toolbar">
+        <div class="filter-group">
+          <button class="filter-pill active" data-mode="all">Tất cả</button>
+          <button class="filter-pill" data-mode="image">Ảnh</button>
+          <button class="filter-pill" data-mode="video">Video</button>
+          <button class="filter-pill" data-mode="favorite">❤️ Yêu thích</button>
+          <button class="filter-pill" data-mode="trash">🗑️ Thùng rác</button>
+          <select id="album-filter" class="select-input">
+            <option value="">Tất cả album</option>
+          </select>
+        </div>
+        <div class="search-group">
+          <button id="empty-trash-btn" class="btn btn-danger btn-sm hidden">Dọn sạch thùng rác</button>
+          <input id="search-input" type="search" class="text-input" placeholder="Tìm theo tên file..." />
+          <button id="refresh-gallery-btn" class="btn btn-ghost btn-sm">Làm mới</button>
+        </div>
+      </div>
+
+      <div id="gallery-empty" class="empty-state hidden">
+        <p>Chưa có ảnh hoặc video nào.</p>
+        <p class="muted">Hãy mở app UpAnh trên điện thoại quét mã QR trong mục <strong>Quản trị &amp; QR</strong> để tự động đồng bộ, hoặc bấm <strong>+ Tải lên</strong>.</p>
+      </div>
+
+      <div id="gallery-timeline" class="timeline"></div>
+
+      <div id="load-more-wrap" class="load-more-wrap hidden">
+        <button id="load-more-btn" class="btn btn-ghost">Tải thêm</button>
+      </div>
+    </main>
+
+    <!-- Admin Tab -->
+    <main id="tab-admin" class="main-content hidden">
+      <div class="admin-grid">
+        <!-- Storage & Server Stats -->
+        <section class="card">
+          <h2>Trạng thái ổ cứng &amp; Server</h2>
+          <div class="stats-grid" id="stats-grid">
+            <div class="stat-box">
+              <span class="stat-label">Trạng thái</span>
+              <strong id="stat-online">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Ảnh / Video</span>
+              <strong id="stat-counts">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Dung lượng đã lưu</span>
+              <strong id="stat-used">--</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">RAM Process</span>
+              <strong id="stat-ram">--</strong>
+            </div>
+          </div>
+          <div class="disk-bar-wrap">
+            <div class="disk-bar-labels">
+              <span id="stat-vault-path" class="muted">--</span>
+              <span id="stat-drive-free" class="muted">--</span>
+            </div>
+            <div class="progress-track lg">
+              <div id="disk-fill" class="progress-fill" style="width:0%"></div>
+            </div>
+          </div>
+          <div class="card-actions">
+            <button id="rebuild-thumbs-btn" class="btn btn-ghost btn-sm">Tạo lại thumbnail thiếu</button>
+            <button id="refresh-stats-btn" class="btn btn-ghost btn-sm">Cập nhật thông số</button>
+          </div>
+          <p id="admin-action-msg" class="muted small-msg"></p>
+        </section>
+
+        <!-- QR Pairing -->
+        <section class="card">
+          <h2>Ghép nối điện thoại (QR Code)</h2>
+          <p class="muted">Nhập địa chỉ Tailscale của máy tính này (ví dụ: <code>http://100.x.y.z:8095</code>) để app Android tự đồng bộ qua mạng riêng.</p>
+          <form id="qr-form" class="stack-form">
+            <label for="qr-server-url">Địa chỉ Server (Tailscale / LAN URL)</label>
+            <input id="qr-server-url" type="url" required placeholder="http://100.x.y.z:8095" />
+            <label for="qr-device-name">Tên thiết bị</label>
+            <input id="qr-device-name" type="text" placeholder="Ví dụ: Điện thoại chính" value="Android" />
+            <button type="submit" class="btn btn-primary">Tạo mã QR ghép nối</button>
+          </form>
+          <div id="qr-result" class="qr-result hidden">
+            <img id="qr-image" alt="QR Pairing Code" />
+            <div class="qr-details">
+              <div><span class="muted">URL:</span> <code id="qr-out-url"></code></div>
+              <div><span class="muted">Token:</span> <code id="qr-out-token"></code></div>
+              <button id="copy-token-btn" class="btn btn-ghost btn-sm">Sao chép Token</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Active Device Tokens -->
+        <section class="card">
+          <h2>Thiết bị đã cấp quyền</h2>
+          <div id="tokens-list" class="tokens-list"></div>
+        </section>
+
+        <!-- Change Password -->
+        <section class="card">
+          <h2>Đổi mật khẩu quản trị</h2>
+          <form id="password-form" class="stack-form">
+            <label for="cur-pass">Mật khẩu hiện tại</label>
+            <input id="cur-pass" type="password" required />
+            <label for="new-pass">Mật khẩu mới (tối thiểu 4 ký tự)</label>
+            <input id="new-pass" type="password" required minlength="4" />
+            <button type="submit" class="btn btn-primary">Cập nhật mật khẩu</button>
+            <p id="pass-msg" class="small-msg"></p>
+          </form>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="lightbox" class="lightbox hidden">
+    <button id="lb-close" class="lb-btn lb-close" title="Đóng (Esc)">✕</button>
+    <button id="lb-prev" class="lb-btn lb-prev" title="Trước">‹</button>
+    <button id="lb-next" class="lb-btn lb-next" title="Sau">›</button>
+    <div id="lb-stage" class="lb-stage"></div>
+    <div class="lb-footer">
+      <div class="lb-meta">
+        <strong id="lb-filename"></strong>
+        <span id="lb-info" class="muted"></span>
+      </div>
+      <div class="lb-actions">
+        <button id="lb-fav" class="btn btn-ghost btn-sm">🤍 Yêu thích</button>
+        <button id="lb-restore" class="btn btn-primary btn-sm hidden">♻️ Khôi phục</button>
+        <a id="lb-download" class="btn btn-primary btn-sm" href="#" download>Tải bản gốc</a>
+        <button id="lb-delete" class="btn btn-danger btn-sm">Xóa</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
