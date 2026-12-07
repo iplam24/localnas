@@ -56,17 +56,13 @@ class ConfigStore {
     return File('${dir.path}/synced_cache_v1.json');
   }
 
+  Future<File> _getHashCacheFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File('${dir.path}/hash_cache_v1.json');
+  }
+
   Future<Map<String, String>> loadSyncedCache() async {
-    try {
-      final file = await _getSyncedCacheFile();
-      if (!await file.exists()) return {};
-      final raw = await file.readAsString();
-      if (raw.isEmpty) return {};
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      return decoded.map((k, v) => MapEntry(k, v.toString()));
-    } catch (_) {
-      return {};
-    }
+    return _readMapFile(await _getSyncedCacheFile());
   }
 
   Future<void> saveSyncedCache(Map<String, String> cache) async {
@@ -74,10 +70,31 @@ class ConfigStore {
     await file.writeAsString(jsonEncode(cache));
   }
 
+  Future<Map<String, String>> loadHashCache() async {
+    return _readMapFile(await _getHashCacheFile());
+  }
+
+  Future<void> saveHashCache(Map<String, String> cache) async {
+    final file = await _getHashCacheFile();
+    await file.writeAsString(jsonEncode(cache));
+  }
+
   Future<void> clearSyncedCache() async {
     final file = await _getSyncedCacheFile();
     if (await file.exists()) {
       await file.delete();
+    }
+  }
+
+  Future<Map<String, String>> _readMapFile(File file) async {
+    try {
+      if (!await file.exists()) return {};
+      final raw = await file.readAsString();
+      if (raw.isEmpty) return {};
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      return decoded.map((k, v) => MapEntry(k, v.toString()));
+    } catch (_) {
+      return {};
     }
   }
 }

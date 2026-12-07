@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -48,6 +49,18 @@ class SyncSummary {
   });
 }
 
+class _PendingAsset {
+  final AssetEntity entity;
+  final String albumName;
+  final String modKey;
+
+  const _PendingAsset({
+    required this.entity,
+    required this.albumName,
+    required this.modKey,
+  });
+}
+
 class _CandidateAsset {
   final AssetEntity entity;
   final String albumName;
@@ -70,6 +83,8 @@ class SyncEngine {
   static const int _notifId = 9001;
   static const String _channelId = 'upanh_sync_channel';
   static const String _channelName = 'Đồng bộ UpAnh';
+  static const int _batchSize = 20;
+  static const int _hashConcurrency = 4;
 
   final ConfigStore _store;
   final FlutterLocalNotificationsPlugin _notifications =
@@ -143,9 +158,169 @@ class SyncEngine {
       return const SyncSummary(uploaded: 0, skipped: 0, failed: 0, message: msg);
     }
 
-    emit(const SyncProgress(isRunning: true, statusText: 'Đang kiểm tra kết nối server...'));
+    emit(const SyncProgress(
+        isRunning: true, statusText: 'Đang kiểm tra kết nối server...'));
 
     final api = ApiClient(baseUrl: config.serverUrl, token: config.deviceToken);
+    final syncedCache = await _store.loadSyncedCache();
+    final hashCache = await _store.loadHashCache();
+    bool syncedDirty = false;
+    bool hashDirty = false;
+
+    int uploaded = 0;
+    int skipped = 0;
+    int failed = 0;
+    int discoveredPending = 0;
+
+    Future<void> flushCaches() async {
+      if (hashDirty) {
+        await _store.saveHashCache(hashCache);
+        hashDirty = false;
+      }
+      if (syncedDirty) {
+        await _store.saveSyncedCache(syncedCache);
+        syncedDirty = false;
+      }
+    }
+
+    Future<void> processBatch(List<_PendingAsset> batch) async {
+      if (batch.isEmpty || _cancelRequested) return;
+
+      emit(SyncProgress(
+        isRunning: true,
+        totalFiles: discoveredPending,
+        completedFiles: uploaded,
+        skippedFiles: skipped,
+        failedFiles: failed,
+        statusText: 'Đang kiểm tra nhanh ${batch.length} file mới...',
+      ));
+
+      final candidates = <_CandidateAsset>[];
+      final needHash = <_PendingAsset>[];
+
+      for (final p in batch) {
+        if (_cancelRequested) break;
+        final cachedHashEntry = hashCache[p.entity.id];
+        if (cachedHashEntry != null &&
+            cachedHashEntry.startsWith('${p.modKey}|')) {
+          final parts = cachedHashEntry.split('|');
+          if (parts.length >= 3 && parts[2].length == 64) {
+            final file = await p.entity.file ?? await p.entity.originFile;
+            final size = int.tryParse(parts[1]) ?? 0;
+            if (file != null && size > 0) {
+              candidates.add(_CandidateAsset(
+                entity: p.entity,
+                albumName: p.albumName,
+                file: file,
+                fileSize: size,
+                sha256: parts[2],
+                modifiedKey: cachedHashEntry,
+              ));
+              continue;
+            }
+          }
+        }
+        needHash.add(p);
+      }
+
+      // Hash remaining uncached files in parallel off the UI isolate
+      for (int i = 0; i < needHash.length && !_cancelRequested; i += _hashConcurrency) {
+        final slice = needHash.sublist(
+          i,
+          i + _hashConcurrency > needHash.length
+              ? needHash.length
+              : i + _hashConcurrency,
+        );
+        final hashed = await Future.wait(slice.map((p) async {
+          try {
+            final file = await p.entity.file ?? await p.entity.originFile;
+            if (file == null || !await file.exists()) return null;
+            final size = await file.length();
+            if (size <= 0) return null;
+            final hash = await computeFileSha256(file);
+            final key = '${p.modKey}|$size|$hash';
+            hashCache[p.entity.id] = key;
+            hashDirty = true;
+            return _CandidateAsset(
+              entity: p.entity,
+              albumName: p.albumName,
+              file: file,
+              fileSize: size,
+              sha256: hash,
+              modifiedKey: key,
+            );
+          } catch (_) {
+            return null;
+          }
+        }));
+        for (final item in hashed) {
+          if (item != null) candidates.add(item);
+        }
+      }
+
+      if (candidates.isEmpty || _cancelRequested) {
+        await flushCaches();
+        return;
+      }
+
+      // Single fast server check for this batch
+      final existingHashes =
+          await api.checkHashes(candidates.map((c) => c.sha256).toList());
+
+      final toUpload = <_CandidateAsset>[];
+      for (final c in candidates) {
+        if (existingHashes.contains(c.sha256)) {
+          syncedCache[c.entity.id] = c.modifiedKey;
+          syncedDirty = true;
+          skipped++;
+        } else {
+          toUpload.add(c);
+        }
+      }
+
+      for (final item in toUpload) {
+        if (_cancelRequested) break;
+        final name = item.entity.title ?? item.file.uri.pathSegments.last;
+
+        await _showProgressNotif(
+          'UpAnh đang đồng bộ ($uploaded đã lên)',
+          name,
+          progress: uploaded,
+          maxProgress: discoveredPending > 0 ? discoveredPending : 1,
+        );
+
+        try {
+          await _uploadSingle(
+            api: api,
+            item: item,
+            fileName: name,
+            deviceName: config.deviceName,
+            onFileProgress: (pct, speed) {
+              emit(SyncProgress(
+                isRunning: true,
+                totalFiles: discoveredPending,
+                completedFiles: uploaded,
+                skippedFiles: skipped,
+                failedFiles: failed,
+                currentFileName: name,
+                currentFileProgress: pct,
+                speedBytesPerSec: speed,
+                statusText: 'Đang tải lên: $name',
+              ));
+            },
+          );
+          syncedCache[item.entity.id] = item.modifiedKey;
+          syncedDirty = true;
+          uploaded++;
+        } catch (e) {
+          failed++;
+          await _store.appendLog('${_shortNow()} • Lỗi $name: $e');
+        }
+      }
+
+      await flushCaches();
+    }
+
     try {
       final stats = await api.getStats();
       if (!stats.storageOnline) {
@@ -161,7 +336,8 @@ class SyncEngine {
         return const SyncSummary(uploaded: 0, skipped: 0, failed: 0, message: msg);
       }
 
-      emit(const SyncProgress(isRunning: true, statusText: 'Đang quét thư viện trên máy...'));
+      emit(const SyncProgress(
+          isRunning: true, statusText: 'Đang quét nhanh thư viện trên máy...'));
 
       final allAlbums = await PhotoManager.getAssetPathList(
         type: RequestType.common,
@@ -171,7 +347,8 @@ class SyncEngine {
       List<AssetPathEntity> targetAlbums;
       if (config.selectedAlbumIds.isNotEmpty) {
         final selectedSet = config.selectedAlbumIds.toSet();
-        targetAlbums = allAlbums.where((a) => selectedSet.contains(a.id)).toList();
+        targetAlbums =
+            allAlbums.where((a) => selectedSet.contains(a.id)).toList();
       } else {
         final cameraAlbums = allAlbums
             .where((a) => !a.isAll && a.name.toLowerCase() == 'camera')
@@ -186,18 +363,17 @@ class SyncEngine {
         }
       }
 
-      final cache = await _store.loadSyncedCache();
-      final pendingCheck = <_CandidateAsset>[];
       final seenAssetIds = <String>{};
-      int skipped = 0;
+      final batchBuffer = <_PendingAsset>[];
 
       for (final album in targetAlbums) {
         if (_cancelRequested) break;
         final totalCount = await album.assetCountAsync;
-        const pageSize = 100;
+        const pageSize = 200;
         for (int page = 0; page * pageSize < totalCount; page++) {
           if (_cancelRequested) break;
-          final assets = await album.getAssetListPaged(page: page, size: pageSize);
+          final assets =
+              await album.getAssetListPaged(page: page, size: pageSize);
           if (assets.isEmpty) break;
 
           for (final asset in assets) {
@@ -206,145 +382,51 @@ class SyncEngine {
 
             final modKey =
                 '${asset.modifiedDateSecond ?? asset.modifiedDateTime.millisecondsSinceEpoch ~/ 1000}';
-            final cached = cache[asset.id];
-            if (cached != null && cached.startsWith('$modKey|')) {
+            final synced = syncedCache[asset.id];
+            if (synced != null && synced.startsWith('$modKey|')) {
               skipped++;
               continue;
             }
 
-            final file = await asset.originFile ?? await asset.file;
-            if (file == null || !await file.exists()) {
-              continue;
-            }
-            final size = await file.length();
-            if (size <= 0) continue;
-
-            emit(SyncProgress(
-              isRunning: true,
-              skippedFiles: skipped,
-              currentFileName: asset.title ?? file.uri.pathSegments.last,
-              statusText: 'Đang kiểm tra mã băm file mới...',
-            ));
-
-            final hash = await _computeSha256(file);
-            pendingCheck.add(_CandidateAsset(
+            discoveredPending++;
+            batchBuffer.add(_PendingAsset(
               entity: asset,
               albumName: album.isAll ? 'Camera' : album.name,
-              file: file,
-              fileSize: size,
-              sha256: hash,
-              modifiedKey: '$modKey|$size|$hash',
+              modKey: modKey,
             ));
+
+            if (batchBuffer.length >= _batchSize) {
+              final currentBatch = List<_PendingAsset>.from(batchBuffer);
+              batchBuffer.clear();
+              await processBatch(currentBatch);
+            }
           }
         }
       }
 
-      if (_cancelRequested) {
-        const msg = 'Đã dừng đồng bộ theo yêu cầu.';
-        emit(SyncProgress(isRunning: false, skippedFiles: skipped, statusText: msg));
-        return SyncSummary(uploaded: 0, skipped: skipped, failed: 0, message: msg);
-      }
-
-      if (pendingCheck.isEmpty) {
-        await _store.saveLastSyncAt(DateTime.now());
-        final msg = 'Tất cả đã đồng bộ ($skipped file đã có).';
-        await _store.appendLog('${_shortNow()} • $msg');
-        emit(SyncProgress(isRunning: false, skippedFiles: skipped, statusText: msg));
-        return SyncSummary(uploaded: 0, skipped: skipped, failed: 0, message: msg);
-      }
-
-      // Batch check against server
-      final existingHashes = <String>{};
-      for (int i = 0; i < pendingCheck.length; i += 50) {
-        final batch = pendingCheck
-            .sublist(i, i + 50 > pendingCheck.length ? pendingCheck.length : i + 50)
-            .map((e) => e.sha256)
-            .toList();
-        existingHashes.addAll(await api.checkHashes(batch));
-      }
-
-      final toUpload = <_CandidateAsset>[];
-      bool cacheDirty = false;
-      for (final item in pendingCheck) {
-        if (existingHashes.contains(item.sha256)) {
-          cache[item.entity.id] = item.modifiedKey;
-          cacheDirty = true;
-          skipped++;
-        } else {
-          toUpload.add(item);
-        }
-      }
-      if (cacheDirty) {
-        await _store.saveSyncedCache(cache);
-      }
-
-      if (toUpload.isEmpty) {
-        await _store.saveLastSyncAt(DateTime.now());
-        final msg = 'Không có file mới cần tải lên ($skipped đã trùng khớp).';
-        await _store.appendLog('${_shortNow()} • $msg');
-        emit(SyncProgress(isRunning: false, skippedFiles: skipped, statusText: msg));
-        return SyncSummary(uploaded: 0, skipped: skipped, failed: 0, message: msg);
-      }
-
-      int uploaded = 0;
-      int failed = 0;
-
-      for (int i = 0; i < toUpload.length; i++) {
-        if (_cancelRequested) break;
-        final item = toUpload[i];
-        final name = item.entity.title ?? item.file.uri.pathSegments.last;
-
-        await _showProgressNotif(
-          'UpAnh đang đồng bộ (${i + 1}/${toUpload.length})',
-          name,
-          progress: i,
-          maxProgress: toUpload.length,
-        );
-
-        try {
-          await _uploadSingle(
-            api: api,
-            item: item,
-            fileName: name,
-            deviceName: config.deviceName,
-            onFileProgress: (pct, speed) {
-              emit(SyncProgress(
-                isRunning: true,
-                totalFiles: toUpload.length,
-                completedFiles: uploaded,
-                skippedFiles: skipped,
-                failedFiles: failed,
-                currentFileName: name,
-                currentFileProgress: pct,
-                speedBytesPerSec: speed,
-                statusText: 'Đang tải lên ${i + 1}/${toUpload.length}: $name',
-              ));
-            },
-          );
-          cache[item.entity.id] = item.modifiedKey;
-          await _store.saveSyncedCache(cache);
-          uploaded++;
-        } catch (e) {
-          failed++;
-          await _store.appendLog('${_shortNow()} • Lỗi $name: $e');
-        }
+      if (batchBuffer.isNotEmpty && !_cancelRequested) {
+        await processBatch(List<_PendingAsset>.from(batchBuffer));
       }
 
       await _store.saveLastSyncAt(DateTime.now());
       final summaryMsg = _cancelRequested
           ? 'Đã dừng: lên $uploaded, bỏ qua $skipped, lỗi $failed.'
-          : 'Hoàn tất: lên $uploaded, bỏ qua $skipped, lỗi $failed.';
+          : uploaded == 0 && failed == 0
+              ? 'Tất cả đã đồng bộ ($skipped file đã có).'
+              : 'Hoàn tất: lên $uploaded, bỏ qua $skipped, lỗi $failed.';
       await _store.appendLog('${_shortNow()} • $summaryMsg');
 
-      await _showProgressNotif(
-        'UpAnh đồng bộ xong',
-        summaryMsg,
-        ongoing: false,
-      );
+      if (uploaded > 0 || failed > 0) {
+        await _showProgressNotif(
+          'UpAnh đồng bộ xong',
+          summaryMsg,
+          ongoing: false,
+        );
+      }
 
       emit(SyncProgress(
         isRunning: false,
-        totalFiles: toUpload.length,
+        totalFiles: discoveredPending,
         completedFiles: uploaded,
         skippedFiles: skipped,
         failedFiles: failed,
@@ -366,6 +448,7 @@ class SyncEngine {
       emit(SyncProgress(isRunning: false, statusText: msg));
       return SyncSummary(uploaded: 0, skipped: 0, failed: 1, message: msg);
     } finally {
+      await flushCaches();
       api.close();
     }
   }
@@ -442,7 +525,10 @@ class SyncEngine {
     onFileProgress(1.0, 0);
   }
 
-  Future<String> computeFileSha256(File file) => _computeSha256(file);
+  Future<String> computeFileSha256(File file) {
+    final path = file.path;
+    return Isolate.run(() => _computeSha256FileSync(path));
+  }
 
   Future<bool> uploadArbitraryFile({
     required File file,
@@ -455,7 +541,7 @@ class SyncEngine {
     final fileSize = await file.length();
     if (fileSize <= 0) return false;
 
-    final hash = await _computeSha256(file);
+    final hash = await computeFileSha256(file);
     final stat = await file.stat();
     final api = ApiClient(baseUrl: config.serverUrl, token: config.deviceToken);
     try {
@@ -514,14 +600,14 @@ class SyncEngine {
     String albumName = 'Camera',
   }) async {
     if (!config.isConfigured) return false;
-    final file = await entity.originFile ?? await entity.file;
+    final file = await entity.file ?? await entity.originFile;
     if (file == null || !await file.exists()) return false;
     final size = await file.length();
     if (size <= 0) return false;
 
     final modKey =
         '${entity.modifiedDateSecond ?? entity.modifiedDateTime.millisecondsSinceEpoch ~/ 1000}';
-    final hash = await _computeSha256(file);
+    final hash = await computeFileSha256(file);
     final name = entity.title ?? file.uri.pathSegments.last;
 
     final api = ApiClient(baseUrl: config.serverUrl, token: config.deviceToken);
@@ -549,22 +635,29 @@ class SyncEngine {
     }
   }
 
-  Future<String> _computeSha256(File file) async {
-    final output = _DigestSink();
-    final input = sha256.startChunkedConversion(output);
-    final stream = file.openRead();
-    await for (final chunk in stream) {
-      input.add(chunk);
-    }
-    input.close();
-    return output.value.toString().toLowerCase();
-  }
-
   String _shortNow() {
     final n = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
     return '${two(n.day)}/${two(n.month)} ${two(n.hour)}:${two(n.minute)}';
   }
+}
+
+String _computeSha256FileSync(String path) {
+  final output = _DigestSink();
+  final input = sha256.startChunkedConversion(output);
+  final raf = File(path).openSync(mode: FileMode.read);
+  try {
+    final buffer = Uint8List(256 * 1024);
+    while (true) {
+      final read = raf.readIntoSync(buffer);
+      if (read <= 0) break;
+      input.add(read == buffer.length ? buffer : buffer.sublist(0, read));
+    }
+  } finally {
+    raf.closeSync();
+  }
+  input.close();
+  return output.value.toString().toLowerCase();
 }
 
 class _DigestSink implements Sink<Digest> {

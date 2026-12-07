@@ -24,8 +24,9 @@ class _ReviewCard {
   final AssetEntity? localAsset;
   final String? localAlbum;
   final MediaItemModel? cloudMedia;
-  final bool backedUpOnPc;
-  final int? matchingCloudId;
+  bool backedUpOnPc;
+  int? matchingCloudId;
+  final String? cachedSha256;
 
   _ReviewCard({
     required this.keyId,
@@ -38,6 +39,7 @@ class _ReviewCard {
     this.cloudMedia,
     this.backedUpOnPc = false,
     this.matchingCloudId,
+    this.cachedSha256,
   });
 }
 
@@ -95,6 +97,14 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
   // Bounded lookahead thumbnail memory cache for local assets
   final Map<String, Uint8List> _decodedThumbMemory = {};
   final Set<String> _decodingInFlight = {};
+
+  // Fast incremental pagination state for local MediaStore
+  AssetPathEntity? _activeLocalAlbum;
+  int _localPage = 0;
+  bool _hasMoreLocal = false;
+  bool _loadingMoreLocal = false;
+  Map<String, String> _localSyncedCache = {};
+  final Map<String, int> _cloudIdBySha = {};
 
   @override
   void initState() {
@@ -157,6 +167,11 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
       _uploadedCount = 0;
       _decodedThumbMemory.clear();
       _decodingInFlight.clear();
+      _activeLocalAlbum = null;
+      _localPage = 0;
+      _hasMoreLocal = false;
+      _loadingMoreLocal = false;
+      _cloudIdBySha.clear();
     });
 
     try {
@@ -194,7 +209,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
         return;
       }
 
-      // Phone or Both mode: instant load from AssetEntity metadata without slow originFile I/O
+      // Phone or Both mode: single fast onlyAll query + initial 25 items in parallel
       final perm = await PhotoManager.requestPermissionExtend();
       if (!perm.hasAccess) {
         setState(() {
@@ -204,12 +219,19 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
         return;
       }
 
-      final albums = await PhotoManager.getAssetPathList(
-        type: RequestType.common,
-        hasAll: true,
-      );
-      final targetAlbum =
-          albums.where((a) => a.isAll).firstOrNull ?? albums.firstOrNull;
+      final fastResults = await Future.wait([
+        PhotoManager.getAssetPathList(
+          type: RequestType.common,
+          hasAll: true,
+          onlyAll: true,
+        ),
+        _store.loadSyncedCache(),
+      ]);
+
+      final albums = fastResults[0] as List<AssetPathEntity>;
+      _localSyncedCache = fastResults[1] as Map<String, String>;
+
+      final targetAlbum = albums.firstOrNull;
       if (targetAlbum == null) {
         setState(() {
           _loading = false;
@@ -218,57 +240,12 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
         return;
       }
 
-      final assets = await targetAlbum.getAssetListPaged(page: 0, size: 100);
+      _activeLocalAlbum = targetAlbum;
+      final assets = await targetAlbum.getAssetListPaged(page: 0, size: 25);
+      _localPage = 0;
+      _hasMoreLocal = assets.length == 25;
 
-      final Map<String, int> cloudIdBySha = {};
-      final cache = await _store.loadSyncedCache();
-      if (_mode == SwipeSourceMode.both && _api != null) {
-        try {
-          String? next;
-          for (int p = 0; p < 5; p++) {
-            final page = await _api!.fetchMedia(cursor: next, limit: 100);
-            for (final m in page.items) {
-              cloudIdBySha[m.sha256.toLowerCase()] = m.id;
-            }
-            next = page.nextCursor;
-            if (next == null) break;
-          }
-        } catch (_) {}
-      }
-
-      final cards = <_ReviewCard>[];
-      for (final a in assets) {
-        int size = 0;
-        bool backedUp = false;
-        int? cloudId;
-
-        final cached = cache[a.id];
-        if (cached != null) {
-          final parts = cached.split('|');
-          if (parts.length >= 2) {
-            size = int.tryParse(parts[1]) ?? 0;
-          }
-          if (parts.length >= 3 && parts[2].length == 64) {
-            final sha = parts[2].toLowerCase();
-            cloudId = cloudIdBySha[sha];
-            backedUp = cloudId != null || _mode == SwipeSourceMode.phone;
-          }
-        }
-
-        final dStr = DateFormat('dd/MM/yyyy').format(a.createDateTime);
-        final sizePart = size > 0 ? ' • ${_fmtBytes(size)}' : '';
-        cards.add(_ReviewCard(
-          keyId: 'local_${a.id}',
-          title: a.title ?? 'IMG_${a.id}',
-          subtitle: '$dStr$sizePart',
-          fileSize: size,
-          isVideo: a.type == AssetType.video,
-          localAsset: a,
-          localAlbum: targetAlbum.isAll ? 'Camera' : targetAlbum.name,
-          backedUpOnPc: backedUp,
-          matchingCloudId: cloudId,
-        ));
-      }
+      final cards = _buildLocalCards(assets, targetAlbum.isAll ? 'Camera' : targetAlbum.name);
 
       if (mounted) {
         setState(() {
@@ -276,6 +253,9 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
           _loading = false;
         });
         _preloadAround(0);
+        if (_mode == SwipeSourceMode.both && _api != null) {
+          _hydrateCloudIdsInBackground();
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -284,6 +264,105 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
           _error = 'Lỗi tải dữ liệu: $e';
         });
       }
+    }
+  }
+
+  List<_ReviewCard> _buildLocalCards(List<AssetEntity> assets, String albumName) {
+    final cards = <_ReviewCard>[];
+    for (final a in assets) {
+      int size = 0;
+      bool backedUp = false;
+      int? cloudId;
+      String? sha;
+
+      final cached = _localSyncedCache[a.id];
+      if (cached != null) {
+        final parts = cached.split('|');
+        if (parts.length >= 2) {
+          size = int.tryParse(parts[1]) ?? 0;
+        }
+        if (parts.length >= 3 && parts[2].length == 64) {
+          sha = parts[2].toLowerCase();
+          cloudId = _cloudIdBySha[sha];
+          backedUp = true;
+        }
+      }
+
+      final dStr = DateFormat('dd/MM/yyyy').format(a.createDateTime);
+      final sizePart = size > 0 ? ' • ${_fmtBytes(size)}' : '';
+      cards.add(_ReviewCard(
+        keyId: 'local_${a.id}',
+        title: a.title ?? 'IMG_${a.id}',
+        subtitle: '$dStr$sizePart',
+        fileSize: size,
+        isVideo: a.type == AssetType.video,
+        localAsset: a,
+        localAlbum: albumName,
+        backedUpOnPc: backedUp,
+        matchingCloudId: cloudId,
+        cachedSha256: sha,
+      ));
+    }
+    return cards;
+  }
+
+  Future<void> _hydrateCloudIdsInBackground() async {
+    if (_api == null) return;
+    try {
+      String? next;
+      for (int p = 0; p < 5; p++) {
+        if (!mounted || _mode != SwipeSourceMode.both) return;
+        final page = await _api!.fetchMedia(cursor: next, limit: 100);
+        for (final m in page.items) {
+          _cloudIdBySha[m.sha256.toLowerCase()] = m.id;
+        }
+        next = page.nextCursor;
+        if (next == null) break;
+      }
+      if (!mounted || _mode != SwipeSourceMode.both) return;
+      bool changed = false;
+      for (final card in _deck) {
+        if (card.cachedSha256 != null && card.matchingCloudId == null) {
+          final cid = _cloudIdBySha[card.cachedSha256!];
+          if (cid != null) {
+            card.matchingCloudId = cid;
+            card.backedUpOnPc = true;
+            changed = true;
+          }
+        }
+      }
+      if (changed && mounted) setState(() {});
+    } catch (_) {}
+  }
+
+  Future<void> _loadMoreLocalIfNeeded() async {
+    if (_mode == SwipeSourceMode.cloud ||
+        !_hasMoreLocal ||
+        _loadingMoreLocal ||
+        _activeLocalAlbum == null ||
+        _cursorIndex < _deck.length - 10) {
+      return;
+    }
+    _loadingMoreLocal = true;
+    try {
+      final nextPage = _localPage + 1;
+      final assets =
+          await _activeLocalAlbum!.getAssetListPaged(page: nextPage, size: 40);
+      if (!mounted) return;
+      if (assets.isEmpty) {
+        _hasMoreLocal = false;
+        return;
+      }
+      _localPage = nextPage;
+      _hasMoreLocal = assets.length == 40;
+      final more = _buildLocalCards(
+        assets,
+        _activeLocalAlbum!.isAll ? 'Camera' : _activeLocalAlbum!.name,
+      );
+      setState(() => _deck.addAll(more));
+    } catch (_) {
+    } finally {
+      _loadingMoreLocal = false;
     }
   }
 
@@ -321,8 +400,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     _decodingInFlight.add(card.keyId);
     try {
       final bytes = await card.localAsset!.thumbnailDataWithSize(
-        const ThumbnailSize(720, 960),
-        quality: 82,
+        const ThumbnailSize(600, 800),
+        quality: 80,
       );
       if (bytes != null && mounted) {
         _decodedThumbMemory[card.keyId] = bytes;
@@ -345,7 +424,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
   Future<void> _resolveLazyFileSize(_ReviewCard card) async {
     if (card.fileSize > 0 || card.localAsset == null) return;
     try {
-      final f = await card.localAsset!.originFile ?? await card.localAsset!.file;
+      final f = await card.localAsset!.file ?? await card.localAsset!.originFile;
       if (f != null && await f.exists()) {
         final len = await f.length();
         if (len > 0 && mounted) {
@@ -528,6 +607,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     }
 
     _preloadAround(_cursorIndex);
+    _loadMoreLocalIfNeeded();
   }
 
   Future<void> _undo() async {
@@ -1334,8 +1414,8 @@ class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
   void initState() {
     super.initState();
     _future = widget.asset.thumbnailDataWithSize(
-      const ThumbnailSize(720, 960),
-      quality: 82,
+      const ThumbnailSize(600, 800),
+      quality: 80,
     );
   }
 
@@ -1344,8 +1424,8 @@ class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.asset.id != widget.asset.id) {
       _future = widget.asset.thumbnailDataWithSize(
-        const ThumbnailSize(720, 960),
-        quality: 82,
+        const ThumbnailSize(600, 800),
+        quality: 80,
       );
     }
   }
