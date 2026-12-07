@@ -35,6 +35,36 @@ class ServerStats {
     this.workingSetBytes = 0,
   });
 
+  ServerStats copyWith({
+    bool? storageOnline,
+    String? vaultPath,
+    int? driveTotalBytes,
+    int? driveFreeBytes,
+    int? totalPhotos,
+    int? totalVideos,
+    int? totalFiles,
+    int? totalBytes,
+    int? favoriteCount,
+    int? trashCount,
+    int? trashBytes,
+    int? workingSetBytes,
+  }) {
+    return ServerStats(
+      storageOnline: storageOnline ?? this.storageOnline,
+      vaultPath: vaultPath ?? this.vaultPath,
+      driveTotalBytes: driveTotalBytes ?? this.driveTotalBytes,
+      driveFreeBytes: driveFreeBytes ?? this.driveFreeBytes,
+      totalPhotos: totalPhotos ?? this.totalPhotos,
+      totalVideos: totalVideos ?? this.totalVideos,
+      totalFiles: totalFiles ?? this.totalFiles,
+      totalBytes: totalBytes ?? this.totalBytes,
+      favoriteCount: favoriteCount ?? this.favoriteCount,
+      trashCount: trashCount ?? this.trashCount,
+      trashBytes: trashBytes ?? this.trashBytes,
+      workingSetBytes: workingSetBytes ?? this.workingSetBytes,
+    );
+  }
+
   factory ServerStats.fromJson(Map<String, dynamic> json) {
     return ServerStats(
       storageOnline: (json['storageOnline'] as bool?) ?? false,
@@ -342,7 +372,10 @@ class ApiClient {
     return (map['offset'] as num?)?.toInt() ?? (offset + bytes.length);
   }
 
-  Future<void> completeUpload(String uploadId, {Uint8List? thumbBytes}) async {
+  Future<MediaItemModel?> completeUpload(
+    String uploadId, {
+    Uint8List? thumbBytes,
+  }) async {
     final req = await _http.postUrl(_uri('/api/uploads/$uploadId/complete'));
     req.headers.set('X-Api-Key', token);
     if (thumbBytes != null && thumbBytes.isNotEmpty) {
@@ -357,5 +390,13 @@ class ApiClient {
     if (res.statusCode != 200) {
       throw HttpException('Complete upload lỗi (${res.statusCode}): $body');
     }
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic> &&
+          decoded['media'] is Map<String, dynamic>) {
+        return MediaItemModel.fromJson(decoded['media'] as Map<String, dynamic>);
+      }
+    } catch (_) {}
+    return null;
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -11,6 +12,7 @@ import 'package:share_plus/share_plus.dart';
 import '../models/app_config.dart';
 import '../models/media_item.dart';
 import '../services/api_client.dart';
+import '../services/live_cloud_store.dart';
 import '../services/sync_engine.dart';
 import '../theme/app_theme.dart';
 import 'media_viewer_screen.dart';
@@ -57,11 +59,16 @@ class _GalleryScreenState extends State<GalleryScreen> {
   String _uploadStatus = '';
   double _uploadPct = 0;
 
+  StreamSubscription<MediaItemModel>? _uploadSub;
+  StreamSubscription<Set<int>>? _deleteSub;
+
   @override
   void initState() {
     super.initState();
     _initApi();
     _scrollCtrl.addListener(_onScroll);
+    _uploadSub = LiveCloudStore.instance.onMediaUploaded.listen(_onRealtimeMediaUploaded);
+    _deleteSub = LiveCloudStore.instance.onMediaDeleted.listen(_onRealtimeMediaDeleted);
     _loadInitial();
   }
 
@@ -77,10 +84,51 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   @override
   void dispose() {
+    _uploadSub?.cancel();
+    _deleteSub?.cancel();
     _scrollCtrl.dispose();
     _searchCtrl.dispose();
     _api?.close();
     super.dispose();
+  }
+
+  void _onRealtimeMediaUploaded(MediaItemModel media) {
+    if (!mounted) return;
+    if (_filter == _GalleryFilter.trash || _filter == _GalleryFilter.favorite) {
+      return;
+    }
+    if (_filter == _GalleryFilter.image && !media.isImage) return;
+    if (_filter == _GalleryFilter.video && !media.isVideo) return;
+    if (_filter == _GalleryFilter.file && !media.isFile) return;
+    if (_selectedAlbum != null && media.albumName != _selectedAlbum) return;
+    if (_searchQuery.isNotEmpty &&
+        !media.fileName.toLowerCase().contains(_searchQuery.toLowerCase())) {
+      return;
+    }
+    if (_items.any((e) => e.id == media.id)) return;
+
+    setState(() {
+      _items.insert(0, media);
+      if (media.albumName != null && media.albumName!.isNotEmpty) {
+        final idx = _albums.indexWhere((a) => a.name == media.albumName);
+        if (idx >= 0) {
+          _albums[idx] = CloudAlbumCount(
+            name: _albums[idx].name,
+            count: _albums[idx].count + 1,
+          );
+        } else {
+          _albums.add(CloudAlbumCount(name: media.albumName!, count: 1));
+        }
+      }
+    });
+  }
+
+  void _onRealtimeMediaDeleted(Set<int> ids) {
+    if (!mounted || _filter == _GalleryFilter.trash) return;
+    if (!_items.any((e) => ids.contains(e.id))) return;
+    setState(() {
+      _items.removeWhere((e) => ids.contains(e.id));
+    });
   }
 
   void _initApi() {
@@ -343,13 +391,21 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
     setState(() => _batchBusy = true);
     try {
+      final deletedItems =
+          _items.where((e) => _selectedIds.contains(e.id)).toList();
       await _api!.batchDelete(_selectedIds.toList(), permanent: permanent);
+      LiveCloudStore.instance
+          .recordBatchDelete(deletedItems, permanent: permanent);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Đã xử lý $count mục.')),
         );
+        setState(() {
+          _items.removeWhere((e) => _selectedIds.contains(e.id));
+          _selectedIds.clear();
+          _selectMode = false;
+        });
       }
-      await _loadInitial();
     } finally {
       if (mounted) setState(() => _batchBusy = false);
     }
@@ -359,13 +415,20 @@ class _GalleryScreenState extends State<GalleryScreen> {
     if (_api == null || _selectedIds.isEmpty) return;
     setState(() => _batchBusy = true);
     try {
+      final restoredItems =
+          _items.where((e) => _selectedIds.contains(e.id)).toList();
       final count = await _api!.batchRestore(_selectedIds.toList());
+      LiveCloudStore.instance.recordBatchRestore(restoredItems);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Đã khôi phục $count mục.')),
         );
+        setState(() {
+          _items.removeWhere((e) => _selectedIds.contains(e.id));
+          _selectedIds.clear();
+          _selectMode = false;
+        });
       }
-      await _loadInitial();
     } finally {
       if (mounted) setState(() => _batchBusy = false);
     }
@@ -396,13 +459,20 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
     setState(() => _batchBusy = true);
     try {
+      final freedBytes = _items.fold<int>(0, (sum, e) => sum + e.fileSize);
       final count = await _api!.emptyTrash();
+      LiveCloudStore.instance.recordEmptyTrash(count, freedBytes);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Đã dọn sạch $count mục khỏi ổ cứng.')),
         );
+        setState(() {
+          _items.clear();
+          _nextCursor = null;
+          _selectedIds.clear();
+          _selectMode = false;
+        });
       }
-      await _loadInitial();
     } finally {
       if (mounted) setState(() => _batchBusy = false);
     }
@@ -446,7 +516,6 @@ class _GalleryScreenState extends State<GalleryScreen> {
           SnackBar(content: Text('Đã đẩy $okCount/${picked.length} file lên ổ cứng PC!')),
         );
       }
-      await _loadInitial();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)

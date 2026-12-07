@@ -35,6 +35,7 @@ class MediaItemModel {
     this.deletedAt,
   });
 
+  bool get isImage => !isVideo && !isFile;
   bool get isVideo => mediaType == 'video';
   bool get isFile => mediaType == 'file';
 

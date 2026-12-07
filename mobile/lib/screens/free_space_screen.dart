@@ -90,67 +90,60 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
       }
 
       final total = await allAlbum.assetCountAsync;
-      final candidates = <({AssetEntity asset, String sha, int size, String name})>[];
 
-      for (int page = 0; page * 100 < total && page < 10; page++) {
-        final list = await allAlbum.getAssetListPaged(page: page, size: 100);
+      for (int page = 0; page * 60 < total && page < 16; page++) {
+        if (!mounted) return;
+        final list = await allAlbum.getAssetListPaged(page: page, size: 60);
         if (list.isEmpty) break;
+
+        final pageCandidates =
+            <({AssetEntity asset, String sha, int size, String name})>[];
         for (final asset in list) {
           final cached = cache[asset.id];
           if (cached == null) continue;
           final parts = cached.split('|');
           if (parts.length < 3 || parts[2].length != 64) continue;
           final size = int.tryParse(parts[1]) ?? 0;
-          candidates.add((
+          pageCandidates.add((
             asset: asset,
-            sha: parts[2],
+            sha: parts[2].toLowerCase(),
             size: size,
             name: asset.title ?? asset.id,
           ));
         }
-      }
 
-      if (candidates.isEmpty) {
-        setState(() {
-          _scanning = false;
-          _statusText = 'Chưa có file nào được xác nhận đồng bộ trước đó.';
-        });
-        return;
-      }
+        if (pageCandidates.isEmpty) continue;
 
-      final verifiedHashes = <String>{};
-      for (int i = 0; i < candidates.length; i += 50) {
-        final batch = candidates
-            .sublist(i, i + 50 > candidates.length ? candidates.length : i + 50)
-            .map((e) => e.sha)
-            .toList();
-        verifiedHashes.addAll(await api.checkHashes(batch));
-      }
+        final verifiedHashes =
+            await api.checkHashes(pageCandidates.map((e) => e.sha).toList());
 
-      final confirmed = <_BackedUpItem>[];
-      for (final c in candidates) {
-        if (verifiedHashes.contains(c.sha.toLowerCase())) {
-          var size = c.size;
-          if (size <= 0) {
-            final f = await c.asset.originFile ?? await c.asset.file;
-            if (f != null && await f.exists()) size = await f.length();
+        final pageConfirmed = <_BackedUpItem>[];
+        for (final c in pageCandidates) {
+          if (verifiedHashes.contains(c.sha)) {
+            pageConfirmed.add(_BackedUpItem(
+              asset: c.asset,
+              sizeBytes: c.size,
+              name: c.name,
+            ));
           }
-          confirmed.add(_BackedUpItem(
-            asset: c.asset,
-            sizeBytes: size,
-            name: c.name,
-          ));
+        }
+
+        if (pageConfirmed.isNotEmpty && mounted) {
+          setState(() {
+            _items.addAll(pageConfirmed);
+            _selectedIds.addAll(pageConfirmed.map((e) => e.asset.id));
+            _statusText =
+                'Đang quét... đã tìm thấy ${_items.length} mục đã sao lưu an toàn trên PC.';
+          });
         }
       }
 
       if (mounted) {
         setState(() {
-          _items = confirmed;
-          _selectedIds.addAll(confirmed.map((e) => e.asset.id));
           _scanning = false;
-          _statusText = confirmed.isEmpty
+          _statusText = _items.isEmpty
               ? 'Không có ảnh trùng đã sao lưu trên máy.'
-              : 'Tìm thấy ${confirmed.length} mục đã sao lưu an toàn trên ổ cứng PC.';
+              : 'Tìm thấy ${_items.length} mục đã sao lưu an toàn trên ổ cứng PC.';
         });
       }
     } catch (e) {
@@ -293,10 +286,11 @@ class _FreeSpaceScreenState extends State<FreeSpaceScreen> {
               ],
             ),
           ),
+          if (_scanning) const LinearProgressIndicator(minHeight: 2.5),
           Expanded(
-            child: _scanning
+            child: _scanning && _items.isEmpty
                 ? const Center(child: CircularProgressIndicator())
-                : _items.isEmpty
+                : !_scanning && _items.isEmpty
                     ? Center(
                         child: OutlinedButton.icon(
                           onPressed: _scanBackedUpItems,

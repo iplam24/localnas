@@ -42,6 +42,7 @@ class _MainShellState extends State<MainShell> {
   AppConfig _config = const AppConfig();
   bool _loaded = false;
   int _tabIndex = 0;
+  final Set<int> _mountedTabs = {0};
 
   @override
   void initState() {
@@ -68,19 +69,26 @@ class _MainShellState extends State<MainShell> {
       );
     }
 
+    void goToTab(int idx) {
+      setState(() {
+        _mountedTabs.add(idx);
+        _tabIndex = idx;
+      });
+    }
+
     final pages = [
       GalleryScreen(
         config: _config,
-        onGoToSettings: () => setState(() => _tabIndex = 4),
+        onGoToSettings: () => goToTab(4),
       ),
       SwipeReviewScreen(
         config: _config,
-        onGoToSettings: () => setState(() => _tabIndex = 4),
+        onGoToSettings: () => goToTab(4),
       ),
       HomeScreen(
         config: _config,
-        onGoToSettings: () => setState(() => _tabIndex = 4),
-        onGoToAlbums: () => setState(() => _tabIndex = 3),
+        onGoToSettings: () => goToTab(4),
+        onGoToAlbums: () => goToTab(3),
       ),
       AlbumsScreen(
         config: _config,
@@ -95,11 +103,17 @@ class _MainShellState extends State<MainShell> {
     return Scaffold(
       body: IndexedStack(
         index: _tabIndex,
-        children: pages,
+        children: List.generate(
+          pages.length,
+          (i) => _mountedTabs.contains(i) ? pages[i] : const SizedBox.shrink(),
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tabIndex,
-        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        onDestinationSelected: (i) => setState(() {
+          _mountedTabs.add(i);
+          _tabIndex = i;
+        }),
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.photo_library_outlined),

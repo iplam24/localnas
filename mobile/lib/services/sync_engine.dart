@@ -8,8 +8,10 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../models/app_config.dart';
+import '../models/media_item.dart';
 import 'api_client.dart';
 import 'config_store.dart';
+import 'live_cloud_store.dart';
 
 class SyncProgress {
   final bool isRunning;
@@ -144,6 +146,7 @@ class SyncEngine {
     AppConfig? overrideConfig,
     bool backgroundMode = false,
     void Function(SyncProgress progress)? onProgress,
+    void Function(MediaItemModel media)? onItemUploaded,
   }) async {
     _cancelRequested = false;
     final config = overrideConfig ?? await _store.loadConfig();
@@ -290,7 +293,7 @@ class SyncEngine {
         );
 
         try {
-          await _uploadSingle(
+          final uploadedMedia = await _uploadSingle(
             api: api,
             item: item,
             fileName: name,
@@ -312,6 +315,20 @@ class SyncEngine {
           syncedCache[item.entity.id] = item.modifiedKey;
           syncedDirty = true;
           uploaded++;
+          if (uploadedMedia != null) {
+            LiveCloudStore.instance.recordUploadedMedia(uploadedMedia);
+            onItemUploaded?.call(uploadedMedia);
+          }
+          emit(SyncProgress(
+            isRunning: true,
+            totalFiles: discoveredPending,
+            completedFiles: uploaded,
+            skippedFiles: skipped,
+            failedFiles: failed,
+            currentFileName: name,
+            currentFileProgress: 1.0,
+            statusText: 'Đã đẩy xong: $name',
+          ));
         } catch (e) {
           failed++;
           await _store.appendLog('${_shortNow()} • Lỗi $name: $e');
@@ -323,6 +340,7 @@ class SyncEngine {
 
     try {
       final stats = await api.getStats();
+      LiveCloudStore.instance.setStats(stats);
       if (!stats.storageOnline) {
         const msg = 'Ổ cứng trên PC đang offline.';
         emit(const SyncProgress(isRunning: false, statusText: msg));
@@ -389,6 +407,17 @@ class SyncEngine {
             }
 
             discoveredPending++;
+            if (discoveredPending % 15 == 1) {
+              emit(SyncProgress(
+                isRunning: true,
+                totalFiles: discoveredPending,
+                completedFiles: uploaded,
+                skippedFiles: skipped,
+                failedFiles: failed,
+                statusText:
+                    'Đang quét: $discoveredPending mới, $skipped đã đồng bộ...',
+              ));
+            }
             batchBuffer.add(_PendingAsset(
               entity: asset,
               albumName: album.isAll ? 'Camera' : album.name,
@@ -453,7 +482,7 @@ class SyncEngine {
     }
   }
 
-  Future<void> _uploadSingle({
+  Future<MediaItemModel?> _uploadSingle({
     required ApiClient api,
     required _CandidateAsset item,
     required String fileName,
@@ -472,7 +501,7 @@ class SyncEngine {
 
     if (init.alreadyExists || init.uploadId == null) {
       onFileProgress(1.0, 0);
-      return;
+      return null;
     }
 
     final uploadId = init.uploadId!;
@@ -521,8 +550,9 @@ class SyncEngine {
       }
     }
 
-    await api.completeUpload(uploadId, thumbBytes: videoThumb);
+    final completed = await api.completeUpload(uploadId, thumbBytes: videoThumb);
     onFileProgress(1.0, 0);
+    return completed;
   }
 
   Future<String> computeFileSha256(File file) {
@@ -586,7 +616,10 @@ class SyncEngine {
         await raf.close();
       }
 
-      await api.completeUpload(uploadId);
+      final completed = await api.completeUpload(uploadId);
+      if (completed != null) {
+        LiveCloudStore.instance.recordUploadedMedia(completed);
+      }
       onProgress?.call(1.0, 0);
       return true;
     } finally {
@@ -612,7 +645,7 @@ class SyncEngine {
 
     final api = ApiClient(baseUrl: config.serverUrl, token: config.deviceToken);
     try {
-      await _uploadSingle(
+      final uploadedMedia = await _uploadSingle(
         api: api,
         item: _CandidateAsset(
           entity: entity,
@@ -626,6 +659,9 @@ class SyncEngine {
         deviceName: config.deviceName,
         onFileProgress: (_, _) {},
       );
+      if (uploadedMedia != null) {
+        LiveCloudStore.instance.recordUploadedMedia(uploadedMedia);
+      }
       final cache = await _store.loadSyncedCache();
       cache[entity.id] = '$modKey|$size|$hash';
       await _store.saveSyncedCache(cache);

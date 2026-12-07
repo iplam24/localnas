@@ -7,6 +7,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../models/app_config.dart';
 import '../services/api_client.dart';
 import '../services/config_store.dart';
+import '../services/live_cloud_store.dart';
 import '../services/sync_engine.dart';
 import '../theme/app_theme.dart';
 import 'free_space_screen.dart';
@@ -43,7 +44,24 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    LiveCloudStore.instance.addListener(_onLiveStoreChanged);
+    _stats = LiveCloudStore.instance.stats;
+    _statsError = LiveCloudStore.instance.statsError;
     _refreshOverview();
+  }
+
+  @override
+  void dispose() {
+    LiveCloudStore.instance.removeListener(_onLiveStoreChanged);
+    super.dispose();
+  }
+
+  void _onLiveStoreChanged() {
+    if (!mounted) return;
+    setState(() {
+      _stats = LiveCloudStore.instance.stats;
+      _statsError = LiveCloudStore.instance.statsError;
+    });
   }
 
   @override
@@ -66,12 +84,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     if (!widget.config.isConfigured) {
-      if (mounted) {
-        setState(() {
-          _stats = null;
-          _statsError = 'Chưa kết nối với máy chủ PC.';
-        });
-      }
+      LiveCloudStore.instance.setError('Chưa kết nối với máy chủ PC.');
       return;
     }
 
@@ -81,19 +94,9 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     try {
       final stats = await client.getStats();
-      if (mounted) {
-        setState(() {
-          _stats = stats;
-          _statsError = null;
-        });
-      }
+      LiveCloudStore.instance.setStats(stats);
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _stats = null;
-          _statsError = e.toString();
-        });
-      }
+      LiveCloudStore.instance.setError(e.toString());
     } finally {
       client.close();
     }
@@ -117,7 +120,15 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       },
     );
-    await _refreshOverview();
+    // Only reload logs/lastSync silently; LiveCloudStore already incremented stats live per file!
+    final logs = await _store.loadLogs();
+    final last = await _store.loadLastSyncAt();
+    if (mounted) {
+      setState(() {
+        _logs = logs;
+        _lastSyncAt = last;
+      });
+    }
   }
 
   Future<void> _pickAndUploadAnyFile() async {
@@ -160,7 +171,6 @@ class _HomeScreenState extends State<HomeScreen> {
           SnackBar(content: Text('Đã đẩy $okCount/${picked.length} file lên ổ cứng PC!')),
         );
       }
-      await _refreshOverview();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -593,10 +603,16 @@ class _MiniStat extends StatelessWidget {
         ),
         child: Column(
           children: [
-            Text(
-              value,
-              style: const TextStyle(
-                  fontWeight: FontWeight.w700, fontSize: 15),
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 180),
+              transitionBuilder: (child, anim) =>
+                  ScaleTransition(scale: anim, child: child),
+              child: Text(
+                value,
+                key: ValueKey<String>(value),
+                style: const TextStyle(
+                    fontWeight: FontWeight.w700, fontSize: 15),
+              ),
             ),
             Text(
               label,

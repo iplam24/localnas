@@ -11,7 +11,9 @@ import 'package:video_player/video_player.dart';
 import '../models/app_config.dart';
 import '../models/media_item.dart';
 import '../services/api_client.dart';
+import '../services/live_cloud_store.dart';
 import '../theme/app_theme.dart';
+import '../widgets/zoomable_image.dart';
 
 class MediaViewerScreen extends StatefulWidget {
   final AppConfig config;
@@ -39,6 +41,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _showOverlay = true;
   bool _busy = false;
   bool _changed = false;
+  bool _isCurrentZoomed = false;
+  double _dismissProgress = 0.0;
 
   @override
   void initState() {
@@ -50,6 +54,27 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       baseUrl: widget.config.serverUrl,
       token: widget.config.deviceToken,
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _precacheAround(_currentIndex);
+    });
+  }
+
+  void _precacheAround(int index) {
+    if (!mounted) return;
+    for (final i in [index - 1, index + 1]) {
+      if (i >= 0 && i < _items.length) {
+        final item = _items[i];
+        if (item.isImage) {
+          precacheImage(
+            CachedNetworkImageProvider(
+              _api.fileUrl(item.id),
+              headers: _api.authHeaders,
+            ),
+            context,
+          );
+        }
+      }
+    }
   }
 
   @override
@@ -167,7 +192,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     setState(() => _busy = true);
     try {
       final id = _current.id;
+      final restoredItem = _current;
       await _api.batchRestore([id]);
+      LiveCloudStore.instance.recordBatchRestore([restoredItem]);
       _changed = true;
       _removeCurrentFromList('Đã khôi phục khỏi thùng rác.');
     } catch (e) {
@@ -210,6 +237,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     setState(() => _busy = true);
     try {
       await _api.deleteMedia(item.id, permanent: widget.isTrashMode);
+      LiveCloudStore.instance
+          .recordBatchDelete([item], permanent: widget.isTrashMode);
       _changed = true;
       _removeCurrentFromList(
         widget.isTrashMode ? 'Đã xóa vĩnh viễn.' : 'Đã chuyển vào thùng rác.',
@@ -307,115 +336,144 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final bgAlpha = (1.0 - _dismissProgress * 0.78).clamp(0.15, 1.0);
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) Navigator.of(context).pop(_changed);
       },
       child: Scaffold(
-        backgroundColor: Colors.black,
+        backgroundColor: Colors.black.withValues(alpha: bgAlpha),
         body: Stack(
           children: [
             PageView.builder(
               controller: _pageCtrl,
+              physics: _isCurrentZoomed
+                  ? const NeverScrollableScrollPhysics()
+                  : const BouncingScrollPhysics(),
               itemCount: _items.length,
-              onPageChanged: (i) => setState(() => _currentIndex = i),
+              onPageChanged: (i) {
+                setState(() {
+                  _currentIndex = i;
+                  _isCurrentZoomed = false;
+                  _dismissProgress = 0.0;
+                });
+                _precacheAround(i);
+              },
               itemBuilder: (ctx, i) {
                 final item = _items[i];
-                return GestureDetector(
-                  onTap: () => setState(() => _showOverlay = !_showOverlay),
-                  child: item.isFile
-                      ? Center(
-                          child: Container(
-                            margin: const EdgeInsets.all(28),
-                            padding: const EdgeInsets.all(26),
-                            decoration: BoxDecoration(
-                              color: AppTheme.surface,
-                              borderRadius: BorderRadius.circular(24),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.12),
-                              ),
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 18, vertical: 10),
-                                  decoration: BoxDecoration(
-                                    gradient: AppTheme.brandGradient,
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                  child: Text(
-                                    item.extensionLabel,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 22,
-                                      fontWeight: FontWeight.w900,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 16),
-                                Text(
-                                  item.fileName,
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  '${_formatBytes(item.fileSize)} • ${item.mimeType}',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                      color: Colors.white60, fontSize: 13),
-                                ),
-                                const SizedBox(height: 18),
-                                FilledButton.icon(
-                                  onPressed: _busy ? null : _saveToPhone,
-                                  icon: const Icon(Icons.download_rounded),
-                                  label: const Text('Lưu file về máy'),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      : item.isVideo
-                          ? _CloudVideoPlayer(
-                          url: _api.fileUrl(item.id),
-                          headers: _api.authHeaders,
-                        )
-                      : InteractiveViewer(
-                          minScale: 1,
-                          maxScale: 4,
-                          child: Center(
-                            child: CachedNetworkImage(
-                              imageUrl: _api.fileUrl(item.id),
-                              httpHeaders: _api.authHeaders,
-                              fit: BoxFit.contain,
-                              placeholder: (_, _) => item.thumbPath != null
-                                  ? CachedNetworkImage(
-                                      imageUrl: _api.thumbUrl(item.id),
-                                      httpHeaders: _api.authHeaders,
-                                      fit: BoxFit.contain,
-                                    )
-                                  : const CircularProgressIndicator(),
-                              errorWidget: (_, _, _) => const Icon(
-                                Icons.broken_image,
-                                color: Colors.white54,
-                                size: 48,
-                              ),
-                            ),
+                if (item.isFile) {
+                  return GestureDetector(
+                    onTap: () => setState(() => _showOverlay = !_showOverlay),
+                    child: Center(
+                      child: Container(
+                        margin: const EdgeInsets.all(28),
+                        padding: const EdgeInsets.all(26),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surface,
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.12),
                           ),
                         ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 18, vertical: 10),
+                              decoration: BoxDecoration(
+                                gradient: AppTheme.brandGradient,
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: Text(
+                                item.extensionLabel,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              item.fileName,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '${_formatBytes(item.fileSize)} • ${item.mimeType}',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                  color: Colors.white60, fontSize: 13),
+                            ),
+                            const SizedBox(height: 18),
+                            FilledButton.icon(
+                              onPressed: _busy ? null : _saveToPhone,
+                              icon: const Icon(Icons.download_rounded),
+                              label: const Text('Lưu file về máy'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
+                if (item.isVideo) {
+                  return GestureDetector(
+                    onTap: () => setState(() => _showOverlay = !_showOverlay),
+                    child: _CloudVideoPlayer(
+                      url: _api.fileUrl(item.id),
+                      headers: _api.authHeaders,
+                    ),
+                  );
+                }
+
+                return ZoomableImageWidget(
+                  onSingleTap: () => setState(() => _showOverlay = !_showOverlay),
+                  onZoomChanged: (zoomed) {
+                    if (i == _currentIndex && zoomed != _isCurrentZoomed) {
+                      setState(() => _isCurrentZoomed = zoomed);
+                    }
+                  },
+                  onDismiss: () => Navigator.of(context).pop(_changed),
+                  onDismissProgress: (p) {
+                    if (i == _currentIndex) {
+                      setState(() => _dismissProgress = p);
+                    }
+                  },
+                  child: Center(
+                    child: CachedNetworkImage(
+                      imageUrl: _api.fileUrl(item.id),
+                      httpHeaders: _api.authHeaders,
+                      fit: BoxFit.contain,
+                      placeholder: (_, _) => item.thumbPath != null
+                          ? CachedNetworkImage(
+                              imageUrl: _api.thumbUrl(item.id),
+                              httpHeaders: _api.authHeaders,
+                              fit: BoxFit.contain,
+                            )
+                          : const CircularProgressIndicator(),
+                      errorWidget: (_, _, _) => const Icon(
+                        Icons.broken_image,
+                        color: Colors.white54,
+                        size: 48,
+                      ),
+                    ),
+                  ),
                 );
               },
             ),
 
             // Top bar
-            if (_showOverlay)
+            if (_showOverlay && _dismissProgress < 0.15)
               Positioned(
                 top: 0,
                 left: 0,
@@ -480,7 +538,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               ),
 
             // Bottom Glass Action Bar
-            if (_showOverlay)
+            if (_showOverlay && _dismissProgress < 0.15)
               Positioned(
                 left: 16,
                 right: 16,

@@ -56,13 +56,13 @@ Thiết kế tập trung vào 3 tiêu chí: **siêu nhẹ RAM (~40–85MB lúc c
 - Tab **Quản trị & Ổ cứng**: Multi-Drive Pool (tự tràn khi đầy ổ), theo dõi dung lượng & RAM, QR ghép nối Tailscale, token thiết bị, tạo lại thumbnail, đổi mật khẩu.
 
 ### App Android (`UpAnh v2.0 VIP`)
-- **Tab Thư viện**: Duyệt ảnh/video/file đang nằm trên ổ cứng PC theo ngày, dải kỷ niệm ở đầu trang, **nhấn giữ hoặc bấm `Chọn` để tích chọn nhiều mục** (Thả tim, Lưu về máy, Chia sẻ sang Zalo/Messenger, Chuyển thùng rác, Khôi phục, Xóa vĩnh viễn), trình xem toàn màn hình zoom 2 ngón + phát video stream trực tiếp, nút nổi **`+ Tải file`** chọn file bất kỳ đẩy lên PC.
-- **Tab Dọn ảnh (Tinder-style 60fps)**:
-  - Hỗ trợ 3 chế độ: **`Trên máy`**, **`Ổ cứng PC`**, hoặc **`Cả 2 nơi`** (hiển thị trạng thái *Đã lưu trên PC* hay *Chỉ trên máy* trên từng thẻ).
-  - **Vuốt phải**: Giữ lại • **Vuốt trái**: Đưa vào hàng chờ xóa • **Vuốt lên**: Đẩy ngay lên ổ cứng PC • **Hoàn tác (↩️)** bay ngược thẻ về.
-  - Khi xác nhận xóa ở chế độ `Cả 2 nơi`, có thể chọn **chỉ xóa trên điện thoại** hoặc **xóa cả điện thoại lẫn ổ cứng PC**.
-- **Tab Đồng bộ**: Dashboard dung lượng ổ cứng PC, RAM PC, nút **Đồng bộ ảnh & video ngay**, nút **Tải lên file bất kỳ**, và công cụ **Giải phóng dung lượng điện thoại** (đối chiếu SHA-256 với server để lọc và xóa an toàn những ảnh/video đã sao lưu trên PC).
-- **Tab Album**: Lưới chọn trực quan từng album trên điện thoại (Camera, Zalo, Screenshots...).
+- **Tab Thư viện (Realtime)**: Duyệt ảnh/video/file đang nằm trên ổ cứng PC theo ngày; **mỗi khi đồng bộ xong 1 ảnh, ảnh mới tự nhảy lên đầu Thư viện ngay lập tức** không cần kéo tải lại; **nhấn giữ hoặc bấm `Chọn`** để thao tác hàng loạt; **Trình xem toàn màn hình mượt mà**: chụm 2 ngón phóng to (`1x–5x`), **chạm đúp để zoom phóng đại**, vuốt trái/phải đổi ảnh mượt (tự khóa vuốt chuyển trang khi đang zoom) và **vuốt xuống để đóng**.
+- **Tab Dọn ảnh (Tinder-style 60fps — Load tức thì)**:
+  - Mở siêu nhanh nhờ nạp lô đầu 8 ảnh và **stream ngầm liên tục**, giải mã ảnh 2 pha (*micro-thumb tức thì -> ảnh nét 720px*). Hỗ trợ chạm vào thẻ để **mở zoom chi tiết**.
+  - Hỗ trợ 3 chế độ: **`Trên máy`**, **`Ổ cứng PC`**, hoặc **`Cả 2 nơi`**.
+  - **Vuốt phải**: Giữ lại • **Vuốt trái**: Đưa vào hàng chờ xóa • **Vuốt lên**: Đẩy ngay lên ổ cứng PC (cộng số lượng realtime lên Đồng bộ) • **Hoàn tác (↩️)** bay ngược thẻ về.
+- **Tab Đồng bộ (Thống kê Realtime)**: Dashboard dung lượng ổ cứng PC, **bộ đếm Ảnh / Video / File & dung lượng cộng `+1` trực tiếp theo thời gian thực ngay khi đẩy xong từng tệp**, nút **Đồng bộ ảnh & video ngay**, nút **Tải lên file bất kỳ**, và công cụ **Giải phóng dung lượng điện thoại** (stream kết quả theo lô ngay lập tức).
+- **Tab Album**: Hiển thị danh sách album tức thì, nạp ảnh bìa và số lượng lười (lazy-load) theo vùng nhìn.
 - **Tab Cài đặt**: Quét QR từ PC, kiểm tra kết nối, cấu hình **Tự động đồng bộ ngầm** (`WorkManager`: chỉ Wi-Fi, chỉ khi sạc, chu kỳ 15p / 30p / 1h / 6h) và nút tắt tối ưu pin cho Xiaomi/Samsung/Oppo.
 
 ---

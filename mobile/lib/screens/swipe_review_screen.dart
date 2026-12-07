@@ -8,8 +8,10 @@ import '../models/app_config.dart';
 import '../models/media_item.dart';
 import '../services/api_client.dart';
 import '../services/config_store.dart';
+import '../services/live_cloud_store.dart';
 import '../services/sync_engine.dart';
 import '../theme/app_theme.dart';
+import '../widgets/zoomable_image.dart';
 
 enum SwipeSourceMode { phone, cloud, both }
 
@@ -94,15 +96,17 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
   bool _crossedThreshold = false;
   bool _executingDelete = false;
 
-  // Bounded lookahead thumbnail memory cache for local assets
+  // Bounded 2-stage thumbnail memory cache for local assets (instant micro -> crisp preview)
   final Map<String, Uint8List> _decodedThumbMemory = {};
+  final Set<String> _hiResDone = {};
   final Set<String> _decodingInFlight = {};
 
-  // Fast incremental pagination state for local MediaStore
+  // Fast incremental & realtime pagination state for local MediaStore
   AssetPathEntity? _activeLocalAlbum;
-  int _localPage = 0;
+  int _localNextStart = 0;
   bool _hasMoreLocal = false;
-  bool _loadingMoreLocal = false;
+  bool _streamingLocal = false;
+  int _loadGeneration = 0;
   Map<String, String> _localSyncedCache = {};
   final Map<String, int> _cloudIdBySha = {};
 
@@ -156,6 +160,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     _isAnimating = false;
     _crossedThreshold = false;
 
+    final gen = ++_loadGeneration;
     setState(() {
       _loading = true;
       _error = null;
@@ -166,11 +171,12 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
       _keptCount = 0;
       _uploadedCount = 0;
       _decodedThumbMemory.clear();
+      _hiResDone.clear();
       _decodingInFlight.clear();
       _activeLocalAlbum = null;
-      _localPage = 0;
+      _localNextStart = 0;
       _hasMoreLocal = false;
-      _loadingMoreLocal = false;
+      _streamingLocal = false;
       _cloudIdBySha.clear();
     });
 
@@ -241,11 +247,17 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
       }
 
       _activeLocalAlbum = targetAlbum;
-      final assets = await targetAlbum.getAssetListPaged(page: 0, size: 25);
-      _localPage = 0;
-      _hasMoreLocal = assets.length == 25;
+      // Fetch tiny initial slice (8 items) for <150ms first paint, then stream remaining items realtime!
+      final firstAssets = await targetAlbum.getAssetListRange(start: 0, end: 8);
+      if (!mounted || gen != _loadGeneration) return;
 
-      final cards = _buildLocalCards(assets, targetAlbum.isAll ? 'Camera' : targetAlbum.name);
+      _localNextStart = firstAssets.length;
+      _hasMoreLocal = firstAssets.length == 8;
+
+      final cards = _buildLocalCards(
+        firstAssets,
+        targetAlbum.isAll ? 'Camera' : targetAlbum.name,
+      );
 
       if (mounted) {
         setState(() {
@@ -253,6 +265,9 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
           _loading = false;
         });
         _preloadAround(0);
+        if (_hasMoreLocal) {
+          _streamMoreLocalInBackground(gen);
+        }
         if (_mode == SwipeSourceMode.both && _api != null) {
           _hydrateCloudIdsInBackground();
         }
@@ -335,34 +350,54 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     } catch (_) {}
   }
 
-  Future<void> _loadMoreLocalIfNeeded() async {
+  Future<void> _streamMoreLocalInBackground(int gen) async {
     if (_mode == SwipeSourceMode.cloud ||
         !_hasMoreLocal ||
-        _loadingMoreLocal ||
-        _activeLocalAlbum == null ||
-        _cursorIndex < _deck.length - 10) {
+        _streamingLocal ||
+        _activeLocalAlbum == null) {
       return;
     }
-    _loadingMoreLocal = true;
+    _streamingLocal = true;
     try {
-      final nextPage = _localPage + 1;
-      final assets =
-          await _activeLocalAlbum!.getAssetListPaged(page: nextPage, size: 40);
-      if (!mounted) return;
-      if (assets.isEmpty) {
-        _hasMoreLocal = false;
-        return;
+      while (mounted &&
+          gen == _loadGeneration &&
+          _hasMoreLocal &&
+          _deck.length < _cursorIndex + 120) {
+        const chunkSize = 30;
+        final nextEnd = _localNextStart + chunkSize;
+        final assets = await _activeLocalAlbum!
+            .getAssetListRange(start: _localNextStart, end: nextEnd);
+        if (!mounted || gen != _loadGeneration) return;
+        if (assets.isEmpty) {
+          _hasMoreLocal = false;
+          break;
+        }
+        _localNextStart += assets.length;
+        _hasMoreLocal = assets.length == chunkSize;
+        final more = _buildLocalCards(
+          assets,
+          _activeLocalAlbum!.isAll ? 'Camera' : _activeLocalAlbum!.name,
+        );
+        if (more.isNotEmpty) {
+          for (final c in more) {
+            if (c.cachedSha256 != null && c.matchingCloudId == null) {
+              final cid = _cloudIdBySha[c.cachedSha256!];
+              if (cid != null) {
+                c.matchingCloudId = cid;
+                c.backedUpOnPc = true;
+              }
+            }
+          }
+          setState(() => _deck.addAll(more));
+          _preloadAround(_cursorIndex);
+        }
       }
-      _localPage = nextPage;
-      _hasMoreLocal = assets.length == 40;
-      final more = _buildLocalCards(
-        assets,
-        _activeLocalAlbum!.isAll ? 'Camera' : _activeLocalAlbum!.name,
-      );
-      setState(() => _deck.addAll(more));
     } catch (_) {
     } finally {
-      _loadingMoreLocal = false;
+      _streamingLocal = false;
+      if (mounted && gen == _loadGeneration) {
+        setState(() {});
+      }
     }
   }
 
@@ -371,14 +406,15 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     if (index > 4) {
       for (int i = 0; i < index - 4 && i < _deck.length; i++) {
         _decodedThumbMemory.remove(_deck[i].keyId);
+        _hiResDone.remove(_deck[i].keyId);
       }
     }
 
-    final end = (index + 6).clamp(0, _deck.length);
+    final end = (index + 5).clamp(0, _deck.length);
     for (int i = index; i < end; i++) {
       final c = _deck[i];
       if (c.localAsset != null) {
-        _ensureLocalThumb(c);
+        _ensureLocalThumb(c, highQuality: i <= index + 2);
       } else if (c.cloudMedia != null && _api != null && mounted) {
         final url = c.cloudMedia!.isVideo
             ? _api!.thumbUrl(c.cloudMedia!.id)
@@ -391,27 +427,42 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     }
   }
 
-  Future<void> _ensureLocalThumb(_ReviewCard card) async {
+  Future<void> _ensureLocalThumb(_ReviewCard card, {bool highQuality = true}) async {
     if (card.localAsset == null) return;
-    if (_decodedThumbMemory.containsKey(card.keyId) ||
-        _decodingInFlight.contains(card.keyId)) {
+    if (_hiResDone.contains(card.keyId) || _decodingInFlight.contains(card.keyId)) {
       return;
     }
     _decodingInFlight.add(card.keyId);
     try {
-      final bytes = await card.localAsset!.thumbnailDataWithSize(
-        const ThumbnailSize(600, 800),
-        quality: 80,
-      );
-      if (bytes != null && mounted) {
-        _decodedThumbMemory[card.keyId] = bytes;
-        if (mounted) {
-          precacheImage(MemoryImage(bytes), context);
+      // Stage 1: Instant micro-thumb from Android MediaStore cache
+      if (!_decodedThumbMemory.containsKey(card.keyId)) {
+        final fastBytes = await card.localAsset!.thumbnailDataWithSize(
+          const ThumbnailSize.square(220),
+          quality: 70,
+        );
+        if (fastBytes != null && mounted) {
+          _decodedThumbMemory[card.keyId] = fastBytes;
+          final idx = _deck.indexWhere((d) => d.keyId == card.keyId);
+          if (idx >= _cursorIndex && idx < _cursorIndex + 3 && mounted) {
+            setState(() {});
+          }
         }
-        // Only trigger rebuild if this card is currently visible in top 3
-        final idx = _deck.indexWhere((d) => d.keyId == card.keyId);
-        if (idx >= _cursorIndex && idx < _cursorIndex + 3 && mounted) {
-          setState(() {});
+      }
+
+      // Stage 2: Crisp high-res card upgrade for top 3 cards
+      if (highQuality && mounted) {
+        final hdBytes = await card.localAsset!.thumbnailDataWithSize(
+          const ThumbnailSize(720, 960),
+          quality: 82,
+        );
+        if (hdBytes != null && mounted) {
+          _decodedThumbMemory[card.keyId] = hdBytes;
+          _hiResDone.add(card.keyId);
+          precacheImage(MemoryImage(hdBytes), context);
+          final idx = _deck.indexWhere((d) => d.keyId == card.keyId);
+          if (idx >= _cursorIndex && idx < _cursorIndex + 3 && mounted) {
+            setState(() {});
+          }
         }
       }
     } catch (_) {
@@ -607,7 +658,34 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     }
 
     _preloadAround(_cursorIndex);
-    _loadMoreLocalIfNeeded();
+    if (_hasMoreLocal && _deck.length < _cursorIndex + 35) {
+      _streamMoreLocalInBackground(_loadGeneration);
+    }
+  }
+
+  void _openZoomViewer(_ReviewCard card) {
+    final thumbBytes = _decodedThumbMemory[card.keyId];
+    Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        opaque: false,
+        pageBuilder: (_, _, _) => FullscreenZoomViewer(
+          title: card.title,
+          subtitle: card.subtitle,
+          localAsset: card.localAsset,
+          networkUrl: card.cloudMedia != null && _api != null
+              ? (card.cloudMedia!.isVideo
+                  ? _api!.thumbUrl(card.cloudMedia!.id)
+                  : _api!.fileUrl(card.cloudMedia!.id))
+              : null,
+          networkHeaders: _api?.authHeaders,
+          placeholder: thumbBytes != null
+              ? Image.memory(thumbBytes, fit: BoxFit.contain)
+              : null,
+        ),
+        transitionsBuilder: (_, anim, _, child) =>
+            FadeTransition(opacity: anim, child: child),
+      ),
+    );
   }
 
   Future<void> _undo() async {
@@ -797,6 +875,14 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
           cloudIds.isNotEmpty) {
         cloudDeleted =
             await _api!.batchDelete(cloudIds, permanent: permanentCloud);
+        final cloudItems = targets
+            .map((e) => e.cloudMedia)
+            .whereType<MediaItemModel>()
+            .toList();
+        if (cloudItems.isNotEmpty) {
+          LiveCloudStore.instance
+              .recordBatchDelete(cloudItems, permanent: permanentCloud);
+        }
       }
 
       if (mounted) {
@@ -886,7 +972,10 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
               },
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
+          if (_streamingLocal)
+            const LinearProgressIndicator(minHeight: 2),
+          const SizedBox(height: 4),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Row(
@@ -911,7 +1000,10 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
               ],
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
+          if (_streamingLocal)
+            const LinearProgressIndicator(minHeight: 2),
+          const SizedBox(height: 4),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
@@ -954,7 +1046,10 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
                                         fontSize: 18,
                                         fontWeight: FontWeight.bold),
                                   ),
-                                  const SizedBox(height: 8),
+                                  const SizedBox(height: 6),
+          if (_streamingLocal)
+            const LinearProgressIndicator(minHeight: 2),
+          const SizedBox(height: 4),
                                   if (_deleteQueue.isNotEmpty)
                                     FilledButton.icon(
                                       style: FilledButton.styleFrom(
@@ -964,7 +1059,10 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
                                       label: Text(
                                           'Xác nhận xóa ${_deleteQueue.length} mục'),
                                     ),
-                                  const SizedBox(height: 8),
+                                  const SizedBox(height: 6),
+          if (_streamingLocal)
+            const LinearProgressIndicator(minHeight: 2),
+          const SizedBox(height: 4),
                                   OutlinedButton.icon(
                                     onPressed: _loadDeck,
                                     icon: const Icon(Icons.refresh),
@@ -1042,8 +1140,9 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
               ),
             ),
 
-          // Top interactive card: zero setState during drag/fly-off!
+          // Top interactive card: zero setState during drag/fly-off! Tap to Zoom!
           GestureDetector(
+            onTap: () => _openZoomViewer(card),
             onPanStart: _onPanStart,
             onPanUpdate: _onPanUpdate,
             onPanEnd: _onPanEnd,
@@ -1135,6 +1234,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
                   card: card,
                   api: _api,
                   predecodedBytes: _decodedThumbMemory[card.keyId],
+                  onZoomTap: () => _openZoomViewer(card),
                 ),
               ),
             ),
@@ -1237,12 +1337,14 @@ class _CardSurface extends StatelessWidget {
   final _ReviewCard card;
   final ApiClient? api;
   final Uint8List? predecodedBytes;
+  final VoidCallback? onZoomTap;
 
   const _CardSurface({
     super.key,
     required this.card,
     required this.api,
     this.predecodedBytes,
+    this.onZoomTap,
   });
 
   @override
@@ -1289,11 +1391,20 @@ class _CardSurface extends StatelessWidget {
               gaplessPlayback: true,
             )
           else if (card.localAsset != null)
-            _LocalAssetPreview(asset: card.localAsset!)
+            Container(
+              color: AppTheme.surface2,
+              child: const Center(
+                child: SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            )
           else
             const Center(child: Icon(Icons.image, size: 48)),
 
-          // Top status pill
+          // Top status pill + Zoom button
           Positioned(
             top: 12,
             left: 12,
@@ -1329,25 +1440,47 @@ class _CardSurface extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (card.isVideo)
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.62),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.videocam, size: 14, color: Colors.white),
-                        SizedBox(width: 4),
-                        Text('Video',
-                            style:
-                                TextStyle(color: Colors.white, fontSize: 11)),
-                      ],
-                    ),
-                  ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (card.isVideo)
+                      Container(
+                        margin: const EdgeInsets.only(right: 6),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.62),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.videocam, size: 14, color: Colors.white),
+                            SizedBox(width: 4),
+                            Text('Video',
+                                style: TextStyle(
+                                    color: Colors.white, fontSize: 11)),
+                          ],
+                        ),
+                      ),
+                    if (onZoomTap != null)
+                      GestureDetector(
+                        onTap: onZoomTap,
+                        child: Container(
+                          padding: const EdgeInsets.all(6),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.62),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.zoom_in_rounded,
+                            color: Colors.white,
+                            size: 18,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -1385,7 +1518,7 @@ class _CardSurface extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${card.subtitle}  •  ← Xóa  |  ↑ Đẩy PC  |  → Giữ',
+                    '${card.subtitle}  •  Chạm để zoom  |  ← Xóa  |  → Giữ',
                     style: const TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                 ],
@@ -1394,60 +1527,6 @@ class _CardSurface extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _LocalAssetPreview extends StatefulWidget {
-  final AssetEntity asset;
-
-  const _LocalAssetPreview({required this.asset});
-
-  @override
-  State<_LocalAssetPreview> createState() => _LocalAssetPreviewState();
-}
-
-class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
-  Future<Uint8List?>? _future;
-
-  @override
-  void initState() {
-    super.initState();
-    _future = widget.asset.thumbnailDataWithSize(
-      const ThumbnailSize(600, 800),
-      quality: 80,
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _LocalAssetPreview oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.asset.id != widget.asset.id) {
-      _future = widget.asset.thumbnailDataWithSize(
-        const ThumbnailSize(600, 800),
-        quality: 80,
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<Uint8List?>(
-      future: _future,
-      builder: (ctx, snap) {
-        if (snap.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        final bytes = snap.data;
-        if (bytes == null) {
-          return const Center(child: Icon(Icons.broken_image, size: 48));
-        }
-        return Image.memory(
-          bytes,
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
-        );
-      },
     );
   }
 }
