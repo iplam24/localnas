@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -429,12 +430,19 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 }
 
                 if (item.isVideo) {
-                  return GestureDetector(
-                    onTap: () => setState(() => _showOverlay = !_showOverlay),
-                    child: _CloudVideoPlayer(
-                      url: _api.fileUrl(item.id),
-                      headers: _api.authHeaders,
-                    ),
+                  return _CloudVideoPlayer(
+                    key: ValueKey('video_${item.id}'),
+                    mediaId: item.id,
+                    fileName: item.fileName,
+                    fileSize: item.fileSize,
+                    api: _api,
+                    showControls: _showOverlay,
+                    isActivePage: i == _currentIndex,
+                    onControlsVisibilityChanged: (visible) {
+                      if (mounted && _showOverlay != visible) {
+                        setState(() => _showOverlay = visible);
+                      }
+                    },
                   );
                 }
 
@@ -684,118 +692,546 @@ class _ActionBtn extends StatelessWidget {
 }
 
 class _CloudVideoPlayer extends StatefulWidget {
-  final String url;
-  final Map<String, String> headers;
+  final int mediaId;
+  final String fileName;
+  final int fileSize;
+  final ApiClient api;
+  final bool showControls;
+  final bool isActivePage;
+  final ValueChanged<bool> onControlsVisibilityChanged;
 
-  const _CloudVideoPlayer({required this.url, required this.headers});
+  const _CloudVideoPlayer({
+    super.key,
+    required this.mediaId,
+    required this.fileName,
+    required this.fileSize,
+    required this.api,
+    required this.showControls,
+    required this.isActivePage,
+    required this.onControlsVisibilityChanged,
+  });
 
   @override
   State<_CloudVideoPlayer> createState() => _CloudVideoPlayerState();
 }
 
 class _CloudVideoPlayerState extends State<_CloudVideoPlayer> {
-  late VideoPlayerController _controller;
+  VideoPlayerController? _controller;
   bool _ready = false;
+  bool _muted = false;
+  bool _isScrubbing = false;
+  double? _scrubMs;
   String? _error;
+
+  bool _isLocalCached = false;
+  bool _downloadingCache = false;
+  double _cacheProgress = 0;
+  bool _disposed = false;
+
+  Timer? _hideTimer;
+  bool _wasBuffering = false;
+  int _stallCount = 0;
+  bool _autoCacheTriggered = false;
+  Duration _lastPosition = Duration.zero;
 
   @override
   void initState() {
     super.initState();
-    _controller = VideoPlayerController.networkUrl(
-      Uri.parse(widget.url),
-      httpHeaders: widget.headers,
-    );
-    _controller.initialize().then((_) {
-      if (!mounted) return;
-      setState(() => _ready = true);
-      _controller.play();
-    }).catchError((Object e) {
-      if (mounted) setState(() => _error = e.toString());
-    });
-    _controller.addListener(() {
-      if (mounted) setState(() {});
-    });
+    _initPlayer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CloudVideoPlayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.isActivePage && oldWidget.isActivePage) {
+      _hideTimer?.cancel();
+      if (_controller?.value.isPlaying == true) {
+        _controller?.pause();
+      }
+    } else if (widget.isActivePage && !oldWidget.isActivePage) {
+      _scheduleAutoHideIfPlaying();
+    }
+
+    if (widget.showControls && !oldWidget.showControls) {
+      _scheduleAutoHideIfPlaying();
+    } else if (!widget.showControls && oldWidget.showControls) {
+      _hideTimer?.cancel();
+    }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _disposed = true;
+    _hideTimer?.cancel();
+    _disposeController();
     super.dispose();
   }
 
+  void _disposeController() {
+    final c = _controller;
+    _controller = null;
+    if (c != null) {
+      c.removeListener(_onControllerUpdate);
+      c.dispose();
+    }
+  }
+
+  Future<void> _initPlayer({Duration? startAt}) async {
+    _disposeController();
+    setState(() {
+      _ready = false;
+      _error = null;
+      _stallCount = 0;
+      _wasBuffering = false;
+    });
+
+    final cachedFile =
+        await widget.api.getCachedVideoIfReady(widget.mediaId, widget.fileName);
+    if (_disposed || !mounted) return;
+
+    final VideoPlayerController nextCtrl;
+    if (cachedFile != null) {
+      _isLocalCached = true;
+      nextCtrl = VideoPlayerController.file(
+        cachedFile,
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+      );
+    } else {
+      _isLocalCached = false;
+      nextCtrl = VideoPlayerController.networkUrl(
+        Uri.parse(widget.api.fileUrl(widget.mediaId)),
+        httpHeaders: widget.api.authHeaders,
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+      );
+    }
+
+    _controller = nextCtrl;
+    nextCtrl.addListener(_onControllerUpdate);
+
+    try {
+      await nextCtrl.initialize();
+      if (_disposed || !mounted || !identical(_controller, nextCtrl)) return;
+      if (_muted) {
+        await nextCtrl.setVolume(0);
+      }
+      if (startAt != null && startAt > Duration.zero) {
+        await nextCtrl.seekTo(startAt);
+      }
+      setState(() => _ready = true);
+      if (widget.isActivePage) {
+        await nextCtrl.play();
+        _scheduleAutoHideIfPlaying();
+      }
+    } catch (e) {
+      if (_disposed || !mounted) return;
+      if (!_isLocalCached && !_autoCacheTriggered) {
+        _autoCacheTriggered = true;
+        _cacheAndSwitchToLocal(resumeAt: startAt ?? _lastPosition);
+      } else {
+        setState(() => _error = e.toString());
+      }
+    }
+  }
+
+  void _onControllerUpdate() {
+    final c = _controller;
+    if (!mounted || c == null) return;
+
+    final val = c.value;
+    if (val.position > Duration.zero) {
+      _lastPosition = val.position;
+    }
+
+    if (val.hasError && !_isLocalCached && !_autoCacheTriggered) {
+      _autoCacheTriggered = true;
+      _cacheAndSwitchToLocal(resumeAt: _lastPosition);
+      return;
+    }
+
+    // Track repeated buffering stalls during streaming -> auto switch to local temp cache
+    if (!_isLocalCached && val.isInitialized && val.isPlaying) {
+      if (val.isBuffering && !_wasBuffering && val.position > const Duration(seconds: 1)) {
+        _stallCount++;
+        if (_stallCount >= 2 &&
+            !_autoCacheTriggered &&
+            widget.fileSize <= 80 * 1024 * 1024) {
+          _autoCacheTriggered = true;
+          _cacheAndSwitchToLocal(resumeAt: _lastPosition);
+        }
+      }
+      _wasBuffering = val.isBuffering;
+    }
+
+    // Show controls automatically if playback pauses or finishes
+    final ended = val.isInitialized &&
+        val.duration > Duration.zero &&
+        val.position >= val.duration - const Duration(milliseconds: 250);
+    if (ended || (!val.isPlaying && !val.isBuffering && _ready)) {
+      _hideTimer?.cancel();
+      if (!widget.showControls) {
+        widget.onControlsVisibilityChanged(true);
+      }
+    }
+
+    setState(() {});
+  }
+
+  Future<void> _cacheAndSwitchToLocal({Duration? resumeAt}) async {
+    if (_downloadingCache || _isLocalCached || _disposed) return;
+    setState(() {
+      _downloadingCache = true;
+      _cacheProgress = 0;
+    });
+
+    try {
+      final cached = await widget.api.downloadToCacheFile(
+        widget.mediaId,
+        widget.fileName,
+        isCancelled: () => _disposed,
+        onProgress: (pct) {
+          if (mounted && !_disposed) {
+            setState(() => _cacheProgress = pct);
+          }
+        },
+      );
+      if (cached == null || _disposed || !mounted) return;
+
+      final targetPos = resumeAt ?? _lastPosition;
+      await _initPlayer(startAt: targetPos);
+    } catch (e) {
+      if (mounted && !_disposed && _controller?.value.hasError == true) {
+        setState(() => _error = e.toString());
+      }
+    } finally {
+      if (mounted && !_disposed) {
+        setState(() => _downloadingCache = false);
+      }
+    }
+  }
+
+  void _scheduleAutoHideIfPlaying() {
+    _hideTimer?.cancel();
+    if (!widget.showControls || _isScrubbing || !widget.isActivePage) return;
+    final c = _controller;
+    if (c == null || !c.value.isPlaying) return;
+
+    _hideTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted || _disposed || _isScrubbing) return;
+      if (_controller?.value.isPlaying == true && widget.showControls) {
+        widget.onControlsVisibilityChanged(false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    final next = !widget.showControls;
+    widget.onControlsVisibilityChanged(next);
+    if (next) {
+      _scheduleAutoHideIfPlaying();
+    } else {
+      _hideTimer?.cancel();
+    }
+  }
+
+  Future<void> _togglePlayPause() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    final dur = c.value.duration;
+    if (c.value.isPlaying) {
+      _hideTimer?.cancel();
+      await c.pause();
+      widget.onControlsVisibilityChanged(true);
+    } else {
+      if (dur > Duration.zero &&
+          c.value.position >= dur - const Duration(milliseconds: 250)) {
+        await c.seekTo(Duration.zero);
+      }
+      await c.play();
+      _scheduleAutoHideIfPlaying();
+    }
+  }
+
+  Future<void> _seekBy(Duration delta) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    final dur = c.value.duration;
+    final rawTarget = c.value.position + delta;
+    final clamped = rawTarget < Duration.zero
+        ? Duration.zero
+        : (rawTarget > dur ? dur : rawTarget);
+    await c.seekTo(clamped);
+    _scheduleAutoHideIfPlaying();
+  }
+
+  Future<void> _toggleMute() async {
+    final c = _controller;
+    setState(() => _muted = !_muted);
+    if (c != null) {
+      await c.setVolume(_muted ? 0 : 1);
+    }
+    _scheduleAutoHideIfPlaying();
+  }
+
   String _fmt(Duration d) {
+    final h = d.inHours;
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$m:$s';
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_error != null) {
+    if (_error != null && !_downloadingCache) {
       return Center(
-        child: Text('Không phát được video: $_error',
-            style: const TextStyle(color: Colors.white70)),
-      );
-    }
-    if (!_ready) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    final dur = _controller.value.duration;
-    final pos = _controller.value.position;
-
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        AspectRatio(
-          aspectRatio: _controller.value.aspectRatio == 0
-              ? 16 / 9
-              : _controller.value.aspectRatio,
-          child: VideoPlayer(_controller),
-        ),
-        GestureDetector(
-          onTap: () {
-            _controller.value.isPlaying
-                ? _controller.pause()
-                : _controller.play();
-          },
-          child: Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.45),
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              _controller.value.isPlaying ? Icons.pause : Icons.play_arrow,
-              color: Colors.white,
-              size: 40,
-            ),
-          ),
-        ),
-        Positioned(
-          left: 16,
-          right: 16,
-          bottom: 96,
-          child: Row(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Text(_fmt(pos),
-                  style: const TextStyle(color: Colors.white, fontSize: 12)),
-              Expanded(
-                child: Slider(
-                  value: pos.inMilliseconds
-                      .clamp(0, dur.inMilliseconds > 0 ? dur.inMilliseconds : 1)
-                      .toDouble(),
-                  max: (dur.inMilliseconds > 0 ? dur.inMilliseconds : 1)
-                      .toDouble(),
-                  onChanged: (v) =>
-                      _controller.seekTo(Duration(milliseconds: v.round())),
-                ),
+              const Icon(Icons.error_outline, color: AppTheme.danger, size: 42),
+              const SizedBox(height: 10),
+              Text(
+                'Không phát được video: $_error',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70),
               ),
-              Text(_fmt(dur),
-                  style: const TextStyle(color: Colors.white, fontSize: 12)),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () {
+                  _autoCacheTriggered = false;
+                  _initPlayer(startAt: _lastPosition);
+                },
+                icon: const Icon(Icons.refresh),
+                label: const Text('Thử phát lại'),
+              ),
             ],
           ),
         ),
-      ],
+      );
+    }
+
+    final c = _controller;
+    final val = c?.value;
+    final dur = (val != null && val.isInitialized) ? val.duration : Duration.zero;
+    final pos = _scrubMs != null
+        ? Duration(milliseconds: _scrubMs!.round())
+        : ((val != null && val.isInitialized) ? val.position : Duration.zero);
+    final maxMs = dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
+
+    double bufferedMs = 0;
+    if (val != null && val.buffered.isNotEmpty) {
+      bufferedMs = val.buffered.last.end.inMilliseconds
+          .toDouble()
+          .clamp(0.0, maxMs);
+    }
+
+    final isBuffering = !_ready || (val?.isBuffering ?? false);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _toggleControls,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          if (_ready && c != null)
+            Center(
+              child: AspectRatio(
+                aspectRatio: val!.aspectRatio == 0 ? 16 / 9 : val.aspectRatio,
+                child: VideoPlayer(c),
+              ),
+            ),
+
+          if (isBuffering)
+            const IgnorePointer(
+              child: CircularProgressIndicator(color: Colors.white),
+            ),
+
+          if (_downloadingCache)
+            Positioned(
+              top: 98,
+              child: IgnorePointer(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                        color: AppTheme.cyan.withValues(alpha: 0.45)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: AppTheme.cyan),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _cacheProgress > 0
+                            ? 'Đang tải đệm mượt ${(_cacheProgress * 100).round()}%'
+                            : 'Đang tải đệm mượt...',
+                        style:
+                            const TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+          // Center playback controls (-10s, Play/Pause, +10s) — auto-hides cleanly!
+          if (_ready && !isBuffering)
+            IgnorePointer(
+              ignoring: !widget.showControls,
+              child: AnimatedOpacity(
+                opacity: widget.showControls ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 200),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      onPressed: () => _seekBy(const Duration(seconds: -10)),
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.black.withValues(alpha: 0.5),
+                      ),
+                      icon: const Icon(Icons.replay_10_rounded,
+                          color: Colors.white, size: 30),
+                    ),
+                    const SizedBox(width: 18),
+                    GestureDetector(
+                      onTap: _togglePlayPause,
+                      child: Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.55),
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          val!.isPlaying
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 42,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 18),
+                    IconButton(
+                      onPressed: () => _seekBy(const Duration(seconds: 10)),
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.black.withValues(alpha: 0.5),
+                      ),
+                      icon: const Icon(Icons.forward_10_rounded,
+                          color: Colors.white, size: 30),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+          // Bottom timeline bar — synchronized with HUD visibility & auto-hides!
+          Positioned(
+            left: 14,
+            right: 14,
+            bottom: 96,
+            child: SafeArea(
+              top: false,
+              child: IgnorePointer(
+                ignoring: !widget.showControls,
+                child: AnimatedOpacity(
+                  opacity: widget.showControls ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 200),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.52),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Row(
+                      children: [
+                        Text(_fmt(pos),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 11.5)),
+                        Expanded(
+                          child: SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              trackHeight: 3,
+                              thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 6),
+                            ),
+                            child: Slider(
+                              value: pos.inMilliseconds
+                                  .toDouble()
+                                  .clamp(0.0, maxMs),
+                              secondaryTrackValue: bufferedMs,
+                              max: maxMs,
+                              onChangeStart: (v) {
+                                _hideTimer?.cancel();
+                                setState(() {
+                                  _isScrubbing = true;
+                                  _scrubMs = v;
+                                });
+                              },
+                              onChanged: (v) => setState(() => _scrubMs = v),
+                              onChangeEnd: (v) async {
+                                setState(() {
+                                  _isScrubbing = false;
+                                  _scrubMs = null;
+                                });
+                                await c?.seekTo(
+                                    Duration(milliseconds: v.round()));
+                                _scheduleAutoHideIfPlaying();
+                              },
+                            ),
+                          ),
+                        ),
+                        Text(_fmt(dur),
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 11.5)),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                              minWidth: 32, minHeight: 32),
+                          onPressed: _toggleMute,
+                          icon: Icon(
+                            _muted
+                                ? Icons.volume_off_rounded
+                                : Icons.volume_up_rounded,
+                            color: Colors.white,
+                            size: 19,
+                          ),
+                        ),
+                        if (!_isLocalCached && !_downloadingCache)
+                          IconButton(
+                            tooltip: 'Tải đệm để tua mượt hơn',
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                                minWidth: 32, minHeight: 32),
+                            onPressed: () {
+                              _autoCacheTriggered = true;
+                              _cacheAndSwitchToLocal(resumeAt: _lastPosition);
+                            },
+                            icon: const Icon(
+                              Icons.downloading_rounded,
+                              color: AppTheme.cyan,
+                              size: 19,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

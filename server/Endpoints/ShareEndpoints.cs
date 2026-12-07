@@ -419,6 +419,7 @@ public static class ShareEndpoints
             string fileName;
             string mimeType;
             string? storageRoot;
+            string? sha256;
 
             using (var conn = db.OpenConnection())
             {
@@ -426,7 +427,7 @@ public static class ShareEndpoints
                     return Results.NotFound();
 
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT relative_path, file_name, mime_type, storage_root FROM media_items WHERE id = $id AND deleted_at IS NULL LIMIT 1;";
+                cmd.CommandText = "SELECT relative_path, file_name, mime_type, storage_root, sha256 FROM media_items WHERE id = $id AND deleted_at IS NULL LIMIT 1;";
                 cmd.Parameters.AddWithValue("$id", mediaId);
                 using var r = cmd.ExecuteReader();
                 if (!r.Read())
@@ -436,6 +437,7 @@ public static class ShareEndpoints
                 fileName = r.GetString(1);
                 mimeType = r.GetString(2);
                 storageRoot = r.IsDBNull(3) ? null : r.GetString(3);
+                sha256 = r.IsDBNull(4) ? null : r.GetString(4);
             }
 
             var fullPath = storage.ResolvePath(storageRoot, relPath);
@@ -448,7 +450,17 @@ public static class ShareEndpoints
                 return Results.File(fullPath, mimeType, fileDownloadName: fileName, enableRangeProcessing: true);
             }
 
-            return Results.File(fullPath, mimeType, enableRangeProcessing: true);
+            ctx.Response.Headers.CacheControl = "private, max-age=86400";
+            var lastMod = new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero);
+            var etag = !string.IsNullOrWhiteSpace(sha256)
+                ? new Microsoft.Net.Http.Headers.EntityTagHeaderValue($"\"{sha256}\"")
+                : null;
+            return Results.File(
+                fullPath,
+                mimeType,
+                lastModified: lastMod,
+                entityTag: etag,
+                enableRangeProcessing: true);
         });
 
         app.MapGet("/api/public/shares/{token}/zip", (

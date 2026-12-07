@@ -336,6 +336,100 @@ class ApiClient {
     return outFile;
   }
 
+  Future<Directory> _ensureVideoCacheDir() async {
+    final dir = await getTemporaryDirectory();
+    final vdir = Directory('${dir.path}/upanh_vcache');
+    if (!await vdir.exists()) {
+      await vdir.create(recursive: true);
+    }
+    return vdir;
+  }
+
+  Future<File?> getCachedVideoIfReady(int id, String fileName) async {
+    final vdir = await _ensureVideoCacheDir();
+    final dot = fileName.lastIndexOf('.');
+    final ext = (dot > 0 && dot < fileName.length - 1)
+        ? fileName.substring(dot).toLowerCase()
+        : '.mp4';
+    final target = File('${vdir.path}/vid_$id$ext');
+    if (await target.exists() && await target.length() > 0) {
+      return target;
+    }
+    return null;
+  }
+
+  Future<File?> downloadToCacheFile(
+    int id,
+    String fileName, {
+    void Function(double pct)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final vdir = await _ensureVideoCacheDir();
+    final dot = fileName.lastIndexOf('.');
+    final ext = (dot > 0 && dot < fileName.length - 1)
+        ? fileName.substring(dot).toLowerCase()
+        : '.mp4';
+    final target = File('${vdir.path}/vid_$id$ext');
+    if (await target.exists() && await target.length() > 0) {
+      onProgress?.call(1.0);
+      return target;
+    }
+
+    // Enforce 150 MB LRU cap on cached video directory
+    const maxCacheBytes = 150 * 1024 * 1024;
+    try {
+      final existing = vdir
+          .listSync()
+          .whereType<File>()
+          .where((f) => !f.path.endsWith('.part'))
+          .map((f) => (file: f, stat: f.statSync()))
+          .toList()
+        ..sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
+      int total = existing.fold<int>(0, (s, e) => s + e.stat.size);
+      for (final entry in existing) {
+        if (total <= maxCacheBytes) break;
+        total -= entry.stat.size;
+        try {
+          entry.file.deleteSync();
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    final partFile = File('${target.path}.part');
+    final req = await _http.getUrl(_uri('/api/media/$id/file'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    if (res.statusCode != 200) {
+      throw HttpException('Tải đệm video thất bại (${res.statusCode})');
+    }
+
+    final expectedLen = res.contentLength;
+    int received = 0;
+    final sink = partFile.openWrite();
+    try {
+      await for (final chunk in res) {
+        if (isCancelled?.call() == true) {
+          await sink.close();
+          if (await partFile.exists()) await partFile.delete();
+          return null;
+        }
+        sink.add(chunk);
+        received += chunk.length;
+        if (expectedLen > 0) {
+          onProgress?.call((received / expectedLen).clamp(0.0, 1.0));
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      if (await target.exists()) await target.delete();
+      return await partFile.rename(target.path);
+    } catch (_) {
+      await sink.close();
+      if (await partFile.exists()) await partFile.delete();
+      rethrow;
+    }
+  }
+
   Future<Set<String>> checkHashes(List<String> hashes) async {
     final req = await _http.postUrl(_uri('/api/sync/check'));
     req.headers.set('X-Api-Key', token);
