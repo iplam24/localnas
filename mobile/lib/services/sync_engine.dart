@@ -444,6 +444,70 @@ class SyncEngine {
 
   Future<String> computeFileSha256(File file) => _computeSha256(file);
 
+  Future<bool> uploadArbitraryFile({
+    required File file,
+    required String fileName,
+    required AppConfig config,
+    String albumName = 'Files',
+    void Function(double pct, double speedBytesPerSec)? onProgress,
+  }) async {
+    if (!config.isConfigured || !await file.exists()) return false;
+    final fileSize = await file.length();
+    if (fileSize <= 0) return false;
+
+    final hash = await _computeSha256(file);
+    final stat = await file.stat();
+    final api = ApiClient(baseUrl: config.serverUrl, token: config.deviceToken);
+    try {
+      final init = await api.initUpload(
+        sha256: hash,
+        fileName: fileName,
+        fileSize: fileSize,
+        takenAt: stat.modified.toUtc().toIso8601String(),
+        albumName: albumName,
+        deviceName: config.deviceName,
+      );
+      if (init.alreadyExists || init.uploadId == null) {
+        onProgress?.call(1.0, 0);
+        return true;
+      }
+
+      final uploadId = init.uploadId!;
+      int offset = init.offset;
+      final chunkSize = init.chunkSize;
+      final raf = await file.open(mode: FileMode.read);
+
+      try {
+        final sw = Stopwatch()..start();
+        int sentBytes = 0;
+        while (offset < fileSize) {
+          await raf.setPosition(offset);
+          final toRead = (fileSize - offset) < chunkSize
+              ? (fileSize - offset)
+              : chunkSize;
+          final chunk = await raf.read(toRead);
+          if (chunk.isEmpty) break;
+          try {
+            offset = await api.uploadChunk(uploadId, offset, chunk);
+            sentBytes += chunk.length;
+            final sec = sw.elapsedMilliseconds / 1000.0;
+            onProgress?.call(offset / fileSize, sec > 0 ? sentBytes / sec : 0);
+          } on ChunkConflictException catch (c) {
+            offset = c.expectedOffset;
+          }
+        }
+      } finally {
+        await raf.close();
+      }
+
+      await api.completeUpload(uploadId);
+      onProgress?.call(1.0, 0);
+      return true;
+    } finally {
+      api.close();
+    }
+  }
+
   Future<bool> uploadSingleAsset({
     required AssetEntity entity,
     required AppConfig config,

@@ -13,6 +13,7 @@ class ServerStats {
   final int driveFreeBytes;
   final int totalPhotos;
   final int totalVideos;
+  final int totalFiles;
   final int totalBytes;
   final int favoriteCount;
   final int trashCount;
@@ -26,6 +27,7 @@ class ServerStats {
     required this.driveFreeBytes,
     required this.totalPhotos,
     required this.totalVideos,
+    this.totalFiles = 0,
     this.totalBytes = 0,
     this.favoriteCount = 0,
     this.trashCount = 0,
@@ -41,6 +43,7 @@ class ServerStats {
       driveFreeBytes: (json['driveFreeBytes'] as num?)?.toInt() ?? 0,
       totalPhotos: (json['totalPhotos'] as num?)?.toInt() ?? 0,
       totalVideos: (json['totalVideos'] as num?)?.toInt() ?? 0,
+      totalFiles: (json['totalFiles'] as num?)?.toInt() ?? 0,
       totalBytes: (json['totalBytes'] as num?)?.toInt() ?? 0,
       favoriteCount: (json['favoriteCount'] as num?)?.toInt() ?? 0,
       trashCount: (json['trashCount'] as num?)?.toInt() ?? 0,

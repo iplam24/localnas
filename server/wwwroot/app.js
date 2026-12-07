@@ -167,6 +167,35 @@
       }
     });
 
+    // Global drag & drop upload for any file
+    let dragCounter = 0;
+    window.addEventListener("dragenter", (e) => {
+      if ($("app-shell").classList.contains("hidden")) return;
+      e.preventDefault();
+      dragCounter++;
+      $("drop-overlay").classList.remove("hidden");
+    });
+    window.addEventListener("dragover", (e) => {
+      if ($("app-shell").classList.contains("hidden")) return;
+      e.preventDefault();
+    });
+    window.addEventListener("dragleave", () => {
+      dragCounter = Math.max(0, dragCounter - 1);
+      if (dragCounter === 0) {
+        $("drop-overlay").classList.add("hidden");
+      }
+    });
+    window.addEventListener("drop", async (e) => {
+      if ($("app-shell").classList.contains("hidden")) return;
+      e.preventDefault();
+      dragCounter = 0;
+      $("drop-overlay").classList.add("hidden");
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) {
+        await uploadFilesFromBrowser(files);
+      }
+    });
+
     // Admin actions
     $("refresh-stats-btn").addEventListener("click", () => {
       loadStats();
@@ -277,7 +306,9 @@
 
       const params = new URLSearchParams({ limit: "60" });
       if (state.nextCursor) params.set("cursor", state.nextCursor);
-      if (state.mode === "image" || state.mode === "video") params.set("type", state.mode);
+      if (state.mode === "image" || state.mode === "video" || state.mode === "file") {
+        params.set("type", state.mode);
+      }
       if (state.mode === "favorite") params.set("favorite", "1");
       if (state.mode === "trash") params.set("trash", "1");
       if (state.album) params.set("album", state.album);
@@ -326,7 +357,17 @@
       card.className = "media-card";
       card.addEventListener("click", () => openLightbox(idx));
 
-      if (item.thumbPath) {
+      if (item.mediaType === "file") {
+        const ext = (item.fileName.includes(".") ? item.fileName.split(".").pop() : "FILE").toUpperCase();
+        const tile = document.createElement("div");
+        tile.className = "file-tile";
+        tile.innerHTML = `
+          <span class="file-ext-pill">${escapeHtml(ext.slice(0, 6))}</span>
+          <span class="file-tile-name">${escapeHtml(item.fileName)}</span>
+          <span class="file-tile-size">${formatBytes(item.fileSize)}</span>
+        `;
+        card.appendChild(tile);
+      } else if (item.thumbPath) {
         const img = document.createElement("img");
         img.loading = "lazy";
         img.src = `/api/media/${item.id}/thumb`;
@@ -379,6 +420,35 @@
       video.autoplay = true;
       video.playsInline = true;
       stage.appendChild(video);
+    } else if (item.mediaType === "file") {
+      if (item.mimeType === "application/pdf") {
+        const frame = document.createElement("iframe");
+        frame.src = fileUrl;
+        frame.className = "lb-pdf";
+        stage.appendChild(frame);
+      } else if ((item.mimeType || "").startsWith("audio/")) {
+        const box = document.createElement("div");
+        box.className = "lb-file-card";
+        box.innerHTML = `<span class="file-ext-pill">AUDIO</span><strong>${escapeHtml(item.fileName)}</strong>`;
+        const audio = document.createElement("audio");
+        audio.src = fileUrl;
+        audio.controls = true;
+        audio.autoplay = true;
+        audio.style.width = "100%";
+        box.appendChild(audio);
+        stage.appendChild(box);
+      } else {
+        const ext = (item.fileName.includes(".") ? item.fileName.split(".").pop() : "FILE").toUpperCase();
+        const box = document.createElement("div");
+        box.className = "lb-file-card";
+        box.innerHTML = `
+          <span class="file-ext-pill">${escapeHtml(ext)}</span>
+          <strong>${escapeHtml(item.fileName)}</strong>
+          <span class="muted">${formatBytes(item.fileSize)} • ${escapeHtml(item.mimeType)}</span>
+          <a class="btn btn-primary" href="${fileUrl}?download=1" download>Tải file về máy</a>
+        `;
+        stage.appendChild(box);
+      }
     } else {
       const img = document.createElement("img");
       img.src = fileUrl;
@@ -468,7 +538,7 @@
       $("storage-pill").className = `pill ${online ? "pill-ok" : "pill-off"}`;
 
       $("stat-online").textContent = online ? "Online" : "Offline";
-      $("stat-counts").textContent = `${s.totalPhotos} ảnh / ${s.totalVideos} video`;
+      $("stat-counts").textContent = `${s.totalPhotos} ảnh / ${s.totalVideos} video / ${s.totalFiles || 0} file`;
       $("stat-used").textContent = formatBytes(s.totalBytes);
       $("stat-ram").textContent = `${(s.workingSetBytes / (1024 * 1024)).toFixed(1)} MB`;
       $("stat-vault-path").textContent = s.vaultPath || "--";
@@ -636,7 +706,7 @@
             fileSize: file.size,
             mimeType: file.type || null,
             takenAt: new Date(file.lastModified).toISOString(),
-            albumName: "WebUpload",
+            albumName: (file.type || "").startsWith("image/") || (file.type || "").startsWith("video/") ? "WebUpload" : "Files",
             deviceName: "Trình duyệt",
           }),
         });

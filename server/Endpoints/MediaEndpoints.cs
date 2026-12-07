@@ -66,7 +66,7 @@ public static class MediaEndpoints
             {
                 conditions.Add("is_favorite = 1");
             }
-            if (!string.IsNullOrWhiteSpace(type) && (type == "image" || type == "video"))
+            if (!string.IsNullOrWhiteSpace(type) && (type == "image" || type == "video" || type == "file"))
             {
                 conditions.Add("media_type = $type");
                 cmd.Parameters.AddWithValue("$type", type);
@@ -166,6 +166,7 @@ public static class MediaEndpoints
                     SELECT {MediaSelectColumns}
                     FROM media_items
                     WHERE deleted_at IS NULL
+                      AND media_type IN ('image', 'video')
                       AND strftime('%m-%d', taken_at) = strftime('%m-%d', 'now')
                       AND strftime('%Y', taken_at) < strftime('%Y', 'now')
                     ORDER BY taken_at DESC
@@ -185,6 +186,7 @@ public static class MediaEndpoints
                     SELECT {MediaSelectColumns}
                     FROM media_items
                     WHERE deleted_at IS NULL
+                      AND media_type IN ('image', 'video')
                     ORDER BY is_favorite DESC, taken_at DESC, id DESC
                     LIMIT 12;
                     """;
@@ -412,6 +414,7 @@ public static class MediaEndpoints
             var drive = storage.GetDriveStats();
             long totalPhotos = 0;
             long totalVideos = 0;
+            long totalFiles = 0;
             long totalBytes = 0;
             long favoriteCount = 0;
             long trashCount = 0;
@@ -425,6 +428,7 @@ public static class MediaEndpoints
                     SELECT
                         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'image' THEN 1 ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'video' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN deleted_at IS NULL AND media_type = 'file' THEN 1 ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN file_size ELSE 0 END), 0),
                         MAX(CASE WHEN deleted_at IS NULL THEN uploaded_at ELSE NULL END),
                         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND is_favorite = 1 THEN 1 ELSE 0 END), 0),
@@ -437,11 +441,12 @@ public static class MediaEndpoints
                 {
                     totalPhotos = r.GetInt64(0);
                     totalVideos = r.GetInt64(1);
-                    totalBytes = r.GetInt64(2);
-                    lastUploadedAt = r.IsDBNull(3) ? null : r.GetString(3);
-                    favoriteCount = r.GetInt64(4);
-                    trashCount = r.GetInt64(5);
-                    trashBytes = r.GetInt64(6);
+                    totalFiles = r.GetInt64(2);
+                    totalBytes = r.GetInt64(3);
+                    lastUploadedAt = r.IsDBNull(4) ? null : r.GetString(4);
+                    favoriteCount = r.GetInt64(5);
+                    trashCount = r.GetInt64(6);
+                    trashBytes = r.GetInt64(7);
                 }
             }
 
@@ -454,6 +459,7 @@ public static class MediaEndpoints
                 driveFreeBytes = drive?.FreeBytes ?? 0,
                 totalPhotos,
                 totalVideos,
+                totalFiles,
                 totalBytes,
                 favoriteCount,
                 trashCount,

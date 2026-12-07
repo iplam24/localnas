@@ -19,6 +19,7 @@ public sealed class StorageGuard
     public string VaultPath { get; }
     public string MarkerPath => Path.Combine(VaultPath, MarkerFileName);
     public string OriginalsDir => Path.Combine(VaultPath, "originals");
+    public string FilesDir => Path.Combine(VaultPath, "files");
     public string ThumbsDir => Path.Combine(VaultPath, "thumbs");
     public string StagingDir => Path.Combine(VaultPath, "staging");
     public string DbDir => Path.Combine(VaultPath, "db");
@@ -63,6 +64,7 @@ public sealed class StorageGuard
     public void EnsureSubdirectories()
     {
         Directory.CreateDirectory(OriginalsDir);
+        Directory.CreateDirectory(FilesDir);
         Directory.CreateDirectory(ThumbsDir);
         Directory.CreateDirectory(StagingDir);
         Directory.CreateDirectory(DbDir);

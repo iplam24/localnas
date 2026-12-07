@@ -43,9 +43,9 @@
       </div>
       <div class="topbar-right">
         <span id="storage-pill" class="pill pill-ok">Ổ cứng: Online</span>
-        <label class="btn btn-primary btn-sm upload-btn" title="Tải ảnh hoặc video từ máy tính">
-          + Tải lên
-          <input id="web-upload-input" type="file" accept="image/*,video/*" multiple hidden />
+        <label class="btn btn-primary btn-sm upload-btn" title="Tải bất kỳ file, ảnh hoặc video nào từ máy tính">
+          + Tải file / ảnh
+          <input id="web-upload-input" type="file" multiple hidden />
         </label>
         <button id="logout-btn" class="btn btn-ghost btn-sm">Đăng xuất</button>
       </div>
@@ -68,6 +68,7 @@
           <button class="filter-pill active" data-mode="all">Tất cả</button>
           <button class="filter-pill" data-mode="image">Ảnh</button>
           <button class="filter-pill" data-mode="video">Video</button>
+          <button class="filter-pill" data-mode="file">📄 Tài liệu &amp; File</button>
           <button class="filter-pill" data-mode="favorite">❤️ Yêu thích</button>
           <button class="filter-pill" data-mode="trash">🗑️ Thùng rác</button>
           <select id="album-filter" class="select-input">
@@ -82,8 +83,8 @@
       </div>
 
       <div id="gallery-empty" class="empty-state hidden">
-        <p>Chưa có ảnh hoặc video nào.</p>
-        <p class="muted">Hãy mở app UpAnh trên điện thoại quét mã QR trong mục <strong>Quản trị &amp; QR</strong> để tự động đồng bộ, hoặc bấm <strong>+ Tải lên</strong>.</p>
+        <p>Chưa có dữ liệu nào.</p>
+        <p class="muted">Kéo thả bất kỳ file nào vào đây, bấm <strong>+ Tải file / ảnh</strong>, hoặc đồng bộ từ app UpAnh trên điện thoại.</p>
       </div>
 
       <div id="gallery-timeline" class="timeline"></div>
@@ -174,6 +175,15 @@
         </section>
       </div>
     </main>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <div class="drop-icon">☁️</div>
+      <h2>Thả file vào đây để đẩy lên ổ cứng</h2>
+      <p class="muted">Hỗ trợ mọi loại file: Ảnh, Video, PDF, ZIP, Word, Excel, APK...</p>
+    </div>
   </div>
 
   <!-- Lightbox Modal -->

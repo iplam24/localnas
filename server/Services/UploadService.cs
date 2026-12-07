@@ -297,15 +297,25 @@ public sealed class UploadService
             }
         }
 
-        var (takenAt, width, height) = ExtractMetadata(partPath, session.TakenAt);
-        var ext = ResolveExtension(session.FileName, session.MimeType);
-        var mediaType = session.MimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase) ? "video" : "image";
+        var mediaType = session.MimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
+            ? "video"
+            : session.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+                ? "image"
+                : "file";
 
-        var relDir = $"originals/{takenAt:yyyy}/{takenAt:MM}";
+        var (takenAt, width, height) = mediaType == "file"
+            ? (ParseClientDateOrNow(session.TakenAt), (int?)null, (int?)null)
+            : ExtractMetadata(partPath, session.TakenAt);
+
+        var ext = ResolveExtension(session.FileName, session.MimeType);
+        var rootFolder = mediaType == "file" ? "files" : "originals";
+        var relDir = $"{rootFolder}/{takenAt:yyyy}/{takenAt:MM}";
         var fullDir = _storage.ResolveVaultRelativePath(relDir);
         System.IO.Directory.CreateDirectory(fullDir);
 
-        var baseName = $"{takenAt:yyyyMMdd_HHmmss}_{session.Sha256[..8]}";
+        var baseName = mediaType == "file"
+            ? $"{SanitizeFileStem(session.FileName)}_{session.Sha256[..8]}"
+            : $"{takenAt:yyyyMMdd_HHmmss}_{session.Sha256[..8]}";
         var targetName = $"{baseName}{ext}";
         var relPath = $"{relDir}/{targetName}";
         var targetPath = _storage.ResolveVaultRelativePath(relPath);
@@ -525,10 +535,40 @@ public sealed class UploadService
         return (taken ?? DateTime.UtcNow, width, height);
     }
 
+    private static DateTime ParseClientDateOrNow(string? clientTakenAt)
+    {
+        if (!string.IsNullOrWhiteSpace(clientTakenAt) &&
+            DateTimeOffset.TryParse(clientTakenAt, out var parsed))
+        {
+            return parsed.UtcDateTime;
+        }
+        return DateTime.UtcNow;
+    }
+
+    private static string SanitizeFileStem(string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        if (string.IsNullOrWhiteSpace(stem))
+            return "file";
+
+        var invalid = Path.GetInvalidFileNameChars().ToHashSet();
+        var cleanChars = stem
+            .Select(c => invalid.Contains(c) || char.IsControl(c) ? '_' : c)
+            .ToArray();
+        var clean = new string(cleanChars).Trim(' ', '.', '_');
+        if (string.IsNullOrEmpty(clean))
+            return "file";
+        return clean.Length > 60 ? clean[..60] : clean;
+    }
+
     private static string InferMimeType(string fileName, string? clientMime)
     {
-        if (!string.IsNullOrWhiteSpace(clientMime) && clientMime.Contains('/'))
+        if (!string.IsNullOrWhiteSpace(clientMime) &&
+            clientMime.Contains('/') &&
+            !string.Equals(clientMime.Trim(), "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+        {
             return clientMime.Trim().ToLowerInvariant();
+        }
 
         var ext = Path.GetExtension(fileName).ToLowerInvariant();
         return ext switch
@@ -545,6 +585,31 @@ public sealed class UploadService
             ".mkv" => "video/x-matroska",
             ".webm" => "video/webm",
             ".3gp" => "video/3gpp",
+            ".pdf" => "application/pdf",
+            ".zip" => "application/zip",
+            ".rar" => "application/vnd.rar",
+            ".7z" => "application/x-7z-compressed",
+            ".tar" => "application/x-tar",
+            ".gz" => "application/gzip",
+            ".doc" => "application/msword",
+            ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".xls" => "application/vnd.ms-excel",
+            ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".ppt" => "application/vnd.ms-powerpoint",
+            ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".txt" or ".log" => "text/plain",
+            ".csv" => "text/csv",
+            ".json" => "application/json",
+            ".xml" => "application/xml",
+            ".md" => "text/markdown",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            ".flac" => "audio/flac",
+            ".m4a" => "audio/mp4",
+            ".ogg" => "audio/ogg",
+            ".apk" => "application/vnd.android.package-archive",
+            ".exe" => "application/vnd.microsoft.portable-executable",
+            ".iso" => "application/x-iso9660-image",
             _ => "application/octet-stream"
         };
     }
@@ -552,7 +617,7 @@ public sealed class UploadService
     private static string ResolveExtension(string fileName, string mimeType)
     {
         var ext = Path.GetExtension(fileName);
-        if (!string.IsNullOrWhiteSpace(ext) && ext.Length <= 10)
+        if (!string.IsNullOrWhiteSpace(ext) && ext.Length <= 15)
         {
             var clean = new string(ext.Where(c => char.IsLetterOrDigit(c) || c == '.').ToArray());
             if (clean.StartsWith('.') && clean.Length >= 2)
@@ -570,7 +635,9 @@ public sealed class UploadService
             "video/quicktime" => ".mov",
             "video/x-matroska" => ".mkv",
             "video/webm" => ".webm",
-            _ => ".bin"
+            "application/pdf" => ".pdf",
+            "application/zip" => ".zip",
+            _ => string.Empty
         };
     }
 

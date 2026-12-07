@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
@@ -77,21 +78,55 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     if (_busy) return;
     setState(() => _busy = true);
     File? tmp;
+    bool keepTmp = false;
     try {
       final item = _current;
       tmp = await _api.downloadToTempFile(item.id, item.fileName);
-      if (item.isVideo) {
+      if (item.isFile) {
+        String? savedPath;
+        try {
+          final dlDir = Directory('/storage/emulated/0/Download');
+          if (await dlDir.exists()) {
+            final dest = File('${dlDir.path}/${item.fileName}');
+            await tmp.copy(dest.path);
+            savedPath = dest.path;
+          }
+        } catch (_) {}
+        if (savedPath == null) {
+          final extDir = await getExternalStorageDirectory();
+          if (extDir != null) {
+            final dest = File('${extDir.path}/${item.fileName}');
+            await tmp.copy(dest.path);
+            savedPath = dest.path;
+          }
+        }
+        if (savedPath != null && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Đã lưu file tại: $savedPath')),
+          );
+        } else {
+          keepTmp = true;
+          await SharePlus.instance.share(
+            ShareParams(files: [XFile(tmp.path)], text: item.fileName),
+          );
+        }
+      } else if (item.isVideo) {
         await PhotoManager.editor.saveVideo(tmp, title: item.fileName);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Đã lưu "${item.fileName}" vào máy.')),
+          );
+        }
       } else {
         await PhotoManager.editor.saveImageWithPath(
           tmp.path,
           title: item.fileName,
         );
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Đã lưu "${item.fileName}" vào máy.')),
-        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Đã lưu "${item.fileName}" vào máy.')),
+          );
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -100,7 +135,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         );
       }
     } finally {
-      if (tmp != null && await tmp.exists()) {
+      if (!keepTmp && tmp != null && await tmp.exists()) {
         await tmp.delete();
       }
       if (mounted) setState(() => _busy = false);
@@ -289,8 +324,66 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 final item = _items[i];
                 return GestureDetector(
                   onTap: () => setState(() => _showOverlay = !_showOverlay),
-                  child: item.isVideo
-                      ? _CloudVideoPlayer(
+                  child: item.isFile
+                      ? Center(
+                          child: Container(
+                            margin: const EdgeInsets.all(28),
+                            padding: const EdgeInsets.all(26),
+                            decoration: BoxDecoration(
+                              color: AppTheme.surface,
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 18, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    gradient: AppTheme.brandGradient,
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                  child: Text(
+                                    item.extensionLabel,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 22,
+                                      fontWeight: FontWeight.w900,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                Text(
+                                  item.fileName,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  '${_formatBytes(item.fileSize)} • ${item.mimeType}',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                      color: Colors.white60, fontSize: 13),
+                                ),
+                                const SizedBox(height: 18),
+                                FilledButton.icon(
+                                  onPressed: _busy ? null : _saveToPhone,
+                                  icon: const Icon(Icons.download_rounded),
+                                  label: const Text('Lưu file về máy'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : item.isVideo
+                          ? _CloudVideoPlayer(
                           url: _api.fileUrl(item.id),
                           headers: _api.authHeaders,
                         )

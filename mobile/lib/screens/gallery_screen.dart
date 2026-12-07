@@ -1,18 +1,21 @@
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/app_config.dart';
 import '../models/media_item.dart';
 import '../services/api_client.dart';
+import '../services/sync_engine.dart';
 import '../theme/app_theme.dart';
 import 'media_viewer_screen.dart';
 
-enum _GalleryFilter { all, image, video, favorite, trash }
+enum _GalleryFilter { all, image, video, file, favorite, trash }
 
 class GalleryScreen extends StatefulWidget {
   final AppConfig config;
@@ -49,6 +52,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
   bool _selectMode = false;
   final Set<int> _selectedIds = {};
   bool _batchBusy = false;
+
+  bool _uploadingFiles = false;
+  String _uploadStatus = '';
+  double _uploadPct = 0;
 
   @override
   void initState() {
@@ -111,7 +118,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
           ? 'image'
           : _filter == _GalleryFilter.video
               ? 'video'
-              : null;
+              : _filter == _GalleryFilter.file
+                  ? 'file'
+                  : null;
       final results = await Future.wait([
         _api!.fetchMedia(
           type: typeParam,
@@ -161,7 +170,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
           ? 'image'
           : _filter == _GalleryFilter.video
               ? 'video'
-              : null;
+              : _filter == _GalleryFilter.file
+                  ? 'file'
+                  : null;
       final page = await _api!.fetchMedia(
         cursor: _nextCursor,
         type: typeParam,
@@ -238,7 +249,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
         File? tmp;
         try {
           tmp = await _api!.downloadToTempFile(item.id, item.fileName);
-          if (item.isVideo) {
+          if (item.isFile) {
+            bool savedLocal = false;
+            try {
+              final dl = Directory('/storage/emulated/0/Download');
+              if (await dl.exists()) {
+                await tmp.copy('${dl.path}/${item.fileName}');
+                savedLocal = true;
+              }
+            } catch (_) {}
+            if (!savedLocal) {
+              final extDir = await getExternalStorageDirectory();
+              if (extDir != null) {
+                await tmp.copy('${extDir.path}/${item.fileName}');
+                savedLocal = true;
+              }
+            }
+          } else if (item.isVideo) {
             await PhotoManager.editor.saveVideo(tmp, title: item.fileName);
           } else {
             await PhotoManager.editor
@@ -378,6 +405,55 @@ class _GalleryScreenState extends State<GalleryScreen> {
       await _loadInitial();
     } finally {
       if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
+  Future<void> _pickAndUploadFiles() async {
+    if (!widget.config.isConfigured || _uploadingFiles) return;
+    final picked = await FilePicker.pickFiles();
+    if (picked.isEmpty) return;
+
+    final engine = SyncEngine();
+    setState(() {
+      _uploadingFiles = true;
+      _uploadPct = 0;
+      _uploadStatus = 'Đang chuẩn bị ${picked.length} file...';
+    });
+
+    int okCount = 0;
+    try {
+      for (int i = 0; i < picked.length; i++) {
+        final pf = picked[i];
+        if (pf.path == null) continue;
+        final f = File(pf.path!);
+        setState(() {
+          _uploadStatus = '(${i + 1}/${picked.length}) ${pf.name}';
+          _uploadPct = 0;
+        });
+        final ok = await engine.uploadArbitraryFile(
+          file: f,
+          fileName: pf.name,
+          config: widget.config,
+          albumName: 'Files',
+          onProgress: (pct, _) {
+            if (mounted) setState(() => _uploadPct = pct);
+          },
+        );
+        if (ok) okCount++;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã đẩy $okCount/${picked.length} file lên ổ cứng PC!')),
+        );
+      }
+      await _loadInitial();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Lỗi tải file: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _uploadingFiles = false);
     }
   }
 
@@ -522,6 +598,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     _buildFilterChip('Tất cả', _GalleryFilter.all),
                     _buildFilterChip('Ảnh', _GalleryFilter.image),
                     _buildFilterChip('Video', _GalleryFilter.video),
+                    _buildFilterChip('📄 File', _GalleryFilter.file),
                     _buildFilterChip('❤️ Yêu thích', _GalleryFilter.favorite),
                     _buildFilterChip('🗑️ Thùng rác', _GalleryFilter.trash),
                     if (_albums.isNotEmpty)
@@ -561,6 +638,30 @@ class _GalleryScreenState extends State<GalleryScreen> {
                         child: const Text('Dọn sạch',
                             style: TextStyle(color: AppTheme.danger)),
                       ),
+                    ],
+                  ),
+                ),
+
+              if (_uploadingFiles)
+                Container(
+                  margin:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surface2,
+                    borderRadius: BorderRadius.circular(14),
+                    border:
+                        Border.all(color: AppTheme.cyan.withValues(alpha: 0.4)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(_uploadStatus,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12)),
+                      const SizedBox(height: 6),
+                      LinearProgressIndicator(value: _uploadPct),
                     ],
                   ),
                 ),
@@ -694,6 +795,15 @@ class _GalleryScreenState extends State<GalleryScreen> {
             ),
         ],
       ),
+      floatingActionButton: (!_selectMode && widget.config.isConfigured)
+          ? FloatingActionButton.extended(
+              onPressed: _uploadingFiles ? null : _pickAndUploadFiles,
+              backgroundColor: AppTheme.indigo,
+              foregroundColor: Colors.white,
+              icon: const Icon(Icons.upload_file_rounded),
+              label: const Text('Tải file'),
+            )
+          : null,
     );
   }
 
@@ -872,8 +982,10 @@ class _GalleryScreenState extends State<GalleryScreen> {
                       children: [
                         ClipRRect(
                           borderRadius: BorderRadius.circular(6),
-                          child: item.thumbPath != null && _api != null
-                              ? CachedNetworkImage(
+                          child: item.isFile
+                              ? _FileGridCard(item: item)
+                              : item.thumbPath != null && _api != null
+                                  ? CachedNetworkImage(
                                   imageUrl: _api!.thumbUrl(item.id),
                                   httpHeaders: _api!.authHeaders,
                                   fit: BoxFit.cover,
@@ -989,6 +1101,84 @@ class _BottomSelectAction extends StatelessWidget {
             Text(label, style: TextStyle(color: color, fontSize: 11)),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _FileGridCard extends StatelessWidget {
+  final MediaItemModel item;
+
+  const _FileGridCard({required this.item});
+
+  Color _badgeColor(String ext) {
+    switch (ext) {
+      case 'PDF':
+        return const Color(0xFFEF4444);
+      case 'ZIP':
+      case 'RAR':
+      case '7Z':
+      case 'TAR':
+      case 'GZ':
+        return const Color(0xFFF59E0B);
+      case 'DOC':
+      case 'DOCX':
+      case 'XLS':
+      case 'XLSX':
+      case 'PPT':
+      case 'PPTX':
+        return const Color(0xFF3B82F6);
+      case 'MP3':
+      case 'WAV':
+      case 'FLAC':
+      case 'M4A':
+      case 'OGG':
+        return const Color(0xFFA855F7);
+      case 'APK':
+        return const Color(0xFF10B981);
+      default:
+        return AppTheme.cyan;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ext = item.extensionLabel;
+    final color = _badgeColor(ext);
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: AppTheme.surface2,
+        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.2),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: color.withValues(alpha: 0.6)),
+            ),
+            child: Text(
+              ext,
+              style: TextStyle(
+                color: color,
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            item.fileName,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 11, color: Colors.white),
+          ),
+        ],
       ),
     );
   }

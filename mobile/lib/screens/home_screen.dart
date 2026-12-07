@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 
@@ -33,6 +36,9 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _statsError;
   List<String> _logs = [];
   String? _lastSyncAt;
+  bool _uploadingAnyFile = false;
+  String _anyFileStatus = '';
+  double _anyFilePct = 0;
 
   @override
   void initState() {
@@ -112,6 +118,62 @@ class _HomeScreenState extends State<HomeScreen> {
       },
     );
     await _refreshOverview();
+  }
+
+  Future<void> _pickAndUploadAnyFile() async {
+    if (!widget.config.isConfigured) {
+      widget.onGoToSettings();
+      return;
+    }
+    if (_uploadingAnyFile) return;
+    final picked = await FilePicker.pickFiles();
+    if (picked.isEmpty) return;
+
+    setState(() {
+      _uploadingAnyFile = true;
+      _anyFilePct = 0;
+      _anyFileStatus = 'Đang chuẩn bị ${picked.length} file...';
+    });
+
+    int okCount = 0;
+    try {
+      for (int i = 0; i < picked.length; i++) {
+        final pf = picked[i];
+        if (pf.path == null) continue;
+        setState(() {
+          _anyFileStatus = '(${i + 1}/${picked.length}) ${pf.name}';
+          _anyFilePct = 0;
+        });
+        final ok = await _engine.uploadArbitraryFile(
+          file: File(pf.path!),
+          fileName: pf.name,
+          config: widget.config,
+          albumName: 'Files',
+          onProgress: (pct, _) {
+            if (mounted) setState(() => _anyFilePct = pct);
+          },
+        );
+        if (ok) okCount++;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Đã đẩy $okCount/${picked.length} file lên ổ cứng PC!')),
+        );
+      }
+      await _refreshOverview();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Lỗi tải file: $e')));
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _uploadingAnyFile = false;
+          _anyFileStatus = '';
+        });
+      }
+    }
   }
 
   String _formatBytes(int bytes) {
@@ -261,8 +323,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         _MiniStat(
                             label: 'Video', value: '${_stats!.totalVideos}'),
                         _MiniStat(
-                            label: 'Yêu thích',
-                            value: '${_stats!.favoriteCount}'),
+                            label: 'File', value: '${_stats!.totalFiles}'),
                         _MiniStat(
                             label: 'Thùng rác', value: '${_stats!.trashCount}'),
                       ],
@@ -389,6 +450,56 @@ class _HomeScreenState extends State<HomeScreen> {
                       Text(
                         'Đồng bộ gần nhất: ${_lastSyncAt!.substring(0, 19).replaceFirst("T", " ")}',
                         style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // Upload Any File Card
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  children: [
+                    ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 6),
+                      leading: Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: AppTheme.violet.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.upload_file_rounded,
+                            color: AppTheme.violet),
+                      ),
+                      title: const Text(
+                        'Tải lên file bất kỳ',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(
+                        _uploadingAnyFile
+                            ? _anyFileStatus
+                            : 'Đẩy PDF, ZIP, Word, Excel, APK, âm thanh... lên ổ cứng PC',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      trailing: _uploadingAnyFile
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.chevron_right),
+                      onTap: _uploadingAnyFile ? null : _pickAndUploadAnyFile,
+                    ),
+                    if (_uploadingAnyFile)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        child: LinearProgressIndicator(value: _anyFilePct),
                       ),
                   ],
                 ),

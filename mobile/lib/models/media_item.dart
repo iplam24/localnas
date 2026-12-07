@@ -36,6 +36,14 @@ class MediaItemModel {
   });
 
   bool get isVideo => mediaType == 'video';
+  bool get isFile => mediaType == 'file';
+
+  String get extensionLabel {
+    final idx = fileName.lastIndexOf('.');
+    if (idx <= 0 || idx >= fileName.length - 1) return 'FILE';
+    final ext = fileName.substring(idx + 1).toUpperCase();
+    return ext.length > 6 ? ext.substring(0, 6) : ext;
+  }
 
   MediaItemModel copyWith({bool? isFavorite, String? deletedAt}) {
     return MediaItemModel(
