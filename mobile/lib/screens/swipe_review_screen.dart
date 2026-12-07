@@ -1,7 +1,6 @@
-import 'dart:typed_data';
-
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:photo_manager/photo_manager.dart';
 
@@ -14,11 +13,13 @@ import '../theme/app_theme.dart';
 
 enum SwipeSourceMode { phone, cloud, both }
 
+enum _SwipeAction { keep, delete, upload }
+
 class _ReviewCard {
   final String keyId;
   final String title;
   final String subtitle;
-  final int fileSize;
+  int fileSize;
   final bool isVideo;
   final AssetEntity? localAsset;
   final String? localAlbum;
@@ -26,7 +27,7 @@ class _ReviewCard {
   final bool backedUpOnPc;
   final int? matchingCloudId;
 
-  const _ReviewCard({
+  _ReviewCard({
     required this.keyId,
     required this.title,
     required this.subtitle,
@@ -42,13 +43,13 @@ class _ReviewCard {
 
 class _SwipeDecision {
   final _ReviewCard card;
-  final bool queuedForDelete;
-  final bool uploaded;
+  final _SwipeAction action;
+  final Offset exitOffset;
 
   const _SwipeDecision({
     required this.card,
-    required this.queuedForDelete,
-    this.uploaded = false,
+    required this.action,
+    required this.exitOffset,
   });
 }
 
@@ -66,9 +67,14 @@ class SwipeReviewScreen extends StatefulWidget {
   State<SwipeReviewScreen> createState() => _SwipeReviewScreenState();
 }
 
-class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
+class _SwipeReviewScreenState extends State<SwipeReviewScreen>
+    with SingleTickerProviderStateMixin {
   final ConfigStore _store = ConfigStore();
   final SyncEngine _engine = SyncEngine();
+
+  final ValueNotifier<Offset> _dragOffset = ValueNotifier<Offset>(Offset.zero);
+  late final AnimationController _animCtrl;
+  Animation<Offset>? _offsetAnim;
 
   SwipeSourceMode _mode = SwipeSourceMode.phone;
   ApiClient? _api;
@@ -82,13 +88,24 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
   int _keptCount = 0;
   int _uploadedCount = 0;
 
-  Offset _dragOffset = Offset.zero;
-  bool _isDragging = false;
+  bool _isAnimating = false;
+  bool _crossedThreshold = false;
   bool _executingDelete = false;
+
+  // Bounded lookahead thumbnail memory cache for local assets
+  final Map<String, Uint8List> _decodedThumbMemory = {};
+  final Set<String> _decodingInFlight = {};
 
   @override
   void initState() {
     super.initState();
+    _animCtrl = AnimationController(vsync: this);
+    _animCtrl.addListener(() {
+      final anim = _offsetAnim;
+      if (anim != null) {
+        _dragOffset.value = anim.value;
+      }
+    });
     _initApi();
     _loadDeck();
   }
@@ -107,6 +124,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
 
   @override
   void dispose() {
+    _animCtrl.dispose();
+    _dragOffset.dispose();
     _api?.close();
     super.dispose();
   }
@@ -122,6 +141,11 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
   }
 
   Future<void> _loadDeck() async {
+    _animCtrl.stop();
+    _dragOffset.value = Offset.zero;
+    _isAnimating = false;
+    _crossedThreshold = false;
+
     setState(() {
       _loading = true;
       _error = null;
@@ -131,7 +155,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
       _deleteQueue.clear();
       _keptCount = 0;
       _uploadedCount = 0;
-      _dragOffset = Offset.zero;
+      _decodedThumbMemory.clear();
+      _decodingInFlight.clear();
     });
 
     try {
@@ -164,11 +189,12 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
             _deck = cards;
             _loading = false;
           });
+          _preloadAround(0);
         }
         return;
       }
 
-      // Phone or Both mode
+      // Phone or Both mode: instant load from AssetEntity metadata without slow originFile I/O
       final perm = await PhotoManager.requestPermissionExtend();
       if (!perm.hasAccess) {
         setState(() {
@@ -182,8 +208,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
         type: RequestType.common,
         hasAll: true,
       );
-      final targetAlbum = albums.where((a) => a.isAll).firstOrNull ??
-          albums.firstOrNull;
+      final targetAlbum =
+          albums.where((a) => a.isAll).firstOrNull ?? albums.firstOrNull;
       if (targetAlbum == null) {
         setState(() {
           _loading = false;
@@ -192,12 +218,11 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
         return;
       }
 
-      final assets = await targetAlbum.getAssetListPaged(page: 0, size: 80);
+      final assets = await targetAlbum.getAssetListPaged(page: 0, size: 100);
 
       final Map<String, int> cloudIdBySha = {};
-      Map<String, String> cache = {};
+      final cache = await _store.loadSyncedCache();
       if (_mode == SwipeSourceMode.both && _api != null) {
-        cache = await _store.loadSyncedCache();
         try {
           String? next;
           for (int p = 0; p < 5; p++) {
@@ -213,28 +238,29 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
 
       final cards = <_ReviewCard>[];
       for (final a in assets) {
-        final f = await a.originFile ?? await a.file;
-        final size = f != null && await f.exists() ? await f.length() : 0;
-        final dStr = DateFormat('dd/MM/yyyy').format(a.createDateTime);
-
+        int size = 0;
         bool backedUp = false;
         int? cloudId;
-        if (_mode == SwipeSourceMode.both) {
-          final cached = cache[a.id];
-          if (cached != null) {
-            final parts = cached.split('|');
-            if (parts.length >= 3) {
-              final sha = parts[2].toLowerCase();
-              cloudId = cloudIdBySha[sha];
-              backedUp = cloudId != null || parts[2].length == 64;
-            }
+
+        final cached = cache[a.id];
+        if (cached != null) {
+          final parts = cached.split('|');
+          if (parts.length >= 2) {
+            size = int.tryParse(parts[1]) ?? 0;
+          }
+          if (parts.length >= 3 && parts[2].length == 64) {
+            final sha = parts[2].toLowerCase();
+            cloudId = cloudIdBySha[sha];
+            backedUp = cloudId != null || _mode == SwipeSourceMode.phone;
           }
         }
 
+        final dStr = DateFormat('dd/MM/yyyy').format(a.createDateTime);
+        final sizePart = size > 0 ? ' • ${_fmtBytes(size)}' : '';
         cards.add(_ReviewCard(
           keyId: 'local_${a.id}',
           title: a.title ?? 'IMG_${a.id}',
-          subtitle: '$dStr • ${_fmtBytes(size)}',
+          subtitle: '$dStr$sizePart',
           fileSize: size,
           isVideo: a.type == AssetType.video,
           localAsset: a,
@@ -249,6 +275,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
           _deck = cards;
           _loading = false;
         });
+        _preloadAround(0);
       }
     } catch (e) {
       if (mounted) {
@@ -260,90 +287,286 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
     }
   }
 
+  void _preloadAround(int index) {
+    // Evict old thumbnails far behind cursor to keep RAM lean
+    if (index > 4) {
+      for (int i = 0; i < index - 4 && i < _deck.length; i++) {
+        _decodedThumbMemory.remove(_deck[i].keyId);
+      }
+    }
+
+    final end = (index + 6).clamp(0, _deck.length);
+    for (int i = index; i < end; i++) {
+      final c = _deck[i];
+      if (c.localAsset != null) {
+        _ensureLocalThumb(c);
+      } else if (c.cloudMedia != null && _api != null && mounted) {
+        final url = c.cloudMedia!.isVideo
+            ? _api!.thumbUrl(c.cloudMedia!.id)
+            : _api!.fileUrl(c.cloudMedia!.id);
+        precacheImage(
+          CachedNetworkImageProvider(url, headers: _api!.authHeaders),
+          context,
+        );
+      }
+    }
+  }
+
+  Future<void> _ensureLocalThumb(_ReviewCard card) async {
+    if (card.localAsset == null) return;
+    if (_decodedThumbMemory.containsKey(card.keyId) ||
+        _decodingInFlight.contains(card.keyId)) {
+      return;
+    }
+    _decodingInFlight.add(card.keyId);
+    try {
+      final bytes = await card.localAsset!.thumbnailDataWithSize(
+        const ThumbnailSize(720, 960),
+        quality: 82,
+      );
+      if (bytes != null && mounted) {
+        _decodedThumbMemory[card.keyId] = bytes;
+        if (mounted) {
+          precacheImage(MemoryImage(bytes), context);
+        }
+        // Only trigger rebuild if this card is currently visible in top 3
+        final idx = _deck.indexWhere((d) => d.keyId == card.keyId);
+        if (idx >= _cursorIndex && idx < _cursorIndex + 3 && mounted) {
+          setState(() {});
+        }
+      }
+    } catch (_) {
+      // Ignore single thumb decode failure
+    } finally {
+      _decodingInFlight.remove(card.keyId);
+    }
+  }
+
+  Future<void> _resolveLazyFileSize(_ReviewCard card) async {
+    if (card.fileSize > 0 || card.localAsset == null) return;
+    try {
+      final f = await card.localAsset!.originFile ?? await card.localAsset!.file;
+      if (f != null && await f.exists()) {
+        final len = await f.length();
+        if (len > 0 && mounted) {
+          setState(() => card.fileSize = len);
+        }
+      }
+    } catch (_) {}
+  }
+
   _ReviewCard? get _currentCard =>
       _cursorIndex < _deck.length ? _deck[_cursorIndex] : null;
 
-  void _commitKeep() {
-    final card = _currentCard;
-    if (card == null) return;
-    setState(() {
-      _history.add(_SwipeDecision(card: card, queuedForDelete: false));
-      _keptCount++;
-      _cursorIndex++;
-      _dragOffset = Offset.zero;
-    });
+  Future<void> _animateOffsetTo(
+    Offset target, {
+    required Duration duration,
+    required Curve curve,
+  }) async {
+    _animCtrl.stop();
+    _animCtrl.duration = duration;
+    _offsetAnim = Tween<Offset>(
+      begin: _dragOffset.value,
+      end: target,
+    ).animate(CurvedAnimation(parent: _animCtrl, curve: curve));
+    _animCtrl.reset();
+    await _animCtrl.forward();
   }
 
-  void _commitQueueDelete() {
-    final card = _currentCard;
-    if (card == null) return;
-    setState(() {
-      _history.add(_SwipeDecision(card: card, queuedForDelete: true));
-      _deleteQueue.add(card);
-      _cursorIndex++;
-      _dragOffset = Offset.zero;
-    });
+  void _onPanStart(DragStartDetails details) {
+    if (_isAnimating || _currentCard == null) return;
+    _animCtrl.stop();
+    _crossedThreshold = false;
   }
 
-  Future<void> _commitSwipeUpUpload() async {
-    final card = _currentCard;
-    if (card == null || card.localAsset == null) {
-      _commitKeep();
-      return;
+  void _onPanUpdate(DragUpdateDetails details) {
+    if (_isAnimating || _currentCard == null) return;
+    final next = _dragOffset.value + details.delta;
+    _dragOffset.value = next;
+
+    final screenW = MediaQuery.sizeOf(context).width;
+    final canUpload = _currentCard!.localAsset != null;
+    final crossed = next.dx.abs() > screenW * 0.24 ||
+        (canUpload && next.dy < -110);
+    if (crossed && !_crossedThreshold) {
+      _crossedThreshold = true;
+      HapticFeedback.selectionClick();
+    } else if (!crossed && _crossedThreshold) {
+      _crossedThreshold = false;
     }
-    if (!widget.config.isConfigured) {
+  }
+
+  Future<void> _onPanEnd(DragEndDetails details) async {
+    final card = _currentCard;
+    if (_isAnimating || card == null) return;
+
+    final size = MediaQuery.sizeOf(context);
+    final screenW = size.width;
+    final screenH = size.height;
+    final cur = _dragOffset.value;
+    final vx = details.velocity.pixelsPerSecond.dx;
+    final vy = details.velocity.pixelsPerSecond.dy;
+
+    if (cur.dx > screenW * 0.24 || (vx > 550 && cur.dx > 20)) {
+      final exit = Offset(
+        screenW * 1.45,
+        cur.dy + (vy * 0.12).clamp(-180.0, 180.0),
+      );
+      await _commitFlyOff(card, _SwipeAction.keep, exit,
+          curve: Curves.easeOutCubic, duration: const Duration(milliseconds: 220));
+    } else if (cur.dx < -screenW * 0.24 || (vx < -550 && cur.dx < -20)) {
+      final exit = Offset(
+        -screenW * 1.45,
+        cur.dy + (vy * 0.12).clamp(-180.0, 180.0),
+      );
+      await _commitFlyOff(card, _SwipeAction.delete, exit,
+          curve: Curves.easeOutCubic, duration: const Duration(milliseconds: 220));
+    } else if (card.localAsset != null &&
+        (cur.dy < -110 || (vy < -650 && cur.dy < -25))) {
+      final exit = Offset(cur.dx * 0.4, -screenH * 1.15);
+      await _commitFlyOff(card, _SwipeAction.upload, exit,
+          curve: Curves.easeOutCubic, duration: const Duration(milliseconds: 230));
+    } else {
+      _isAnimating = true;
+      await _animateOffsetTo(
+        Offset.zero,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutBack,
+      );
+      _isAnimating = false;
+    }
+  }
+
+  Future<void> _triggerButtonAction(_SwipeAction action) async {
+    final card = _currentCard;
+    if (_isAnimating || card == null) return;
+    final size = MediaQuery.sizeOf(context);
+    late final Offset exit;
+    switch (action) {
+      case _SwipeAction.keep:
+        exit = Offset(size.width * 1.45, 40);
+      case _SwipeAction.delete:
+        exit = Offset(-size.width * 1.45, 40);
+      case _SwipeAction.upload:
+        if (card.localAsset == null) return;
+        exit = Offset(0, -size.height * 1.15);
+    }
+    await _commitFlyOff(
+      card,
+      action,
+      exit,
+      curve: Curves.easeInOutCubic,
+      duration: const Duration(milliseconds: 240),
+    );
+  }
+
+  Future<void> _commitFlyOff(
+    _ReviewCard card,
+    _SwipeAction action,
+    Offset exitTarget, {
+    required Curve curve,
+    required Duration duration,
+  }) async {
+    if (action == _SwipeAction.upload && !widget.config.isConfigured) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Chưa kết nối PC để đẩy ảnh lên.')),
       );
-      setState(() => _dragOffset = Offset.zero);
+      _isAnimating = true;
+      await _animateOffsetTo(
+        Offset.zero,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutBack,
+      );
+      _isAnimating = false;
       return;
     }
 
+    _isAnimating = true;
+    HapticFeedback.lightImpact();
+
+    await _animateOffsetTo(exitTarget, duration: duration, curve: curve);
+    if (!mounted) return;
+
+    _dragOffset.value = Offset.zero;
     setState(() {
       _history.add(
-          _SwipeDecision(card: card, queuedForDelete: false, uploaded: true));
-      _keptCount++;
-      _uploadedCount++;
+        _SwipeDecision(card: card, action: action, exitOffset: exitTarget),
+      );
+      switch (action) {
+        case _SwipeAction.keep:
+          _keptCount++;
+        case _SwipeAction.delete:
+          _deleteQueue.add(card);
+        case _SwipeAction.upload:
+          _keptCount++;
+          _uploadedCount++;
+      }
       _cursorIndex++;
-      _dragOffset = Offset.zero;
+      _isAnimating = false;
     });
 
-    final ok = await _engine.uploadSingleAsset(
-      entity: card.localAsset!,
-      config: widget.config,
-      albumName: card.localAlbum ?? 'Camera',
-    );
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(ok
-              ? '☁️ Đã đẩy "${card.title}" lên ổ cứng PC!'
-              : 'Lỗi đẩy "${card.title}" lên PC.'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+    if (action == _SwipeAction.delete) {
+      _resolveLazyFileSize(card);
+    } else if (action == _SwipeAction.upload && card.localAsset != null) {
+      _engine
+          .uploadSingleAsset(
+            entity: card.localAsset!,
+            config: widget.config,
+            albumName: card.localAlbum ?? 'Camera',
+          )
+          .then((ok) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(ok
+                ? '☁️ Đã đẩy "${card.title}" lên ổ cứng PC!'
+                : 'Lỗi đẩy "${card.title}" lên PC.'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      });
     }
+
+    _preloadAround(_cursorIndex);
   }
 
-  void _undo() {
-    if (_history.isEmpty || _cursorIndex == 0) return;
+  Future<void> _undo() async {
+    if (_isAnimating || _history.isEmpty || _cursorIndex == 0) return;
+    _isAnimating = true;
     final last = _history.removeLast();
+
+    _dragOffset.value = last.exitOffset;
     setState(() {
       _cursorIndex--;
-      if (last.queuedForDelete) {
-        _deleteQueue.removeWhere((c) => c.keyId == last.card.keyId);
-      } else {
-        _keptCount = (_keptCount - 1).clamp(0, 999999);
-        if (last.uploaded) {
+      switch (last.action) {
+        case _SwipeAction.keep:
+          _keptCount = (_keptCount - 1).clamp(0, 999999);
+        case _SwipeAction.delete:
+          _deleteQueue.removeWhere((c) => c.keyId == last.card.keyId);
+        case _SwipeAction.upload:
+          _keptCount = (_keptCount - 1).clamp(0, 999999);
           _uploadedCount = (_uploadedCount - 1).clamp(0, 999999);
-        }
       }
-      _dragOffset = Offset.zero;
     });
+
+    await _animateOffsetTo(
+      Offset.zero,
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+    );
+    _isAnimating = false;
   }
 
   Future<void> _openConfirmDeleteSheet() async {
     if (_deleteQueue.isEmpty) return;
+
+    // Resolve any pending file sizes before showing confirmation sheet
+    for (final card in _deleteQueue) {
+      if (card.fileSize == 0 && card.localAsset != null) {
+        await _resolveLazyFileSize(card);
+      }
+    }
+    if (!mounted) return;
 
     final selectedKeys = _deleteQueue.map((e) => e.keyId).toSet();
     bool deleteBothPlaces = _mode == SwipeSourceMode.both;
@@ -382,7 +605,9 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
                               style: Theme.of(ctx).textTheme.titleMedium,
                             ),
                             Text(
-                              'Tiết kiệm khoảng ${_fmtBytes(totalBytes)}',
+                              totalBytes > 0
+                                  ? 'Tiết kiệm khoảng ${_fmtBytes(totalBytes)}'
+                                  : '${activeItems.length} mục chờ xóa',
                               style: const TextStyle(color: AppTheme.cyan),
                             ),
                           ],
@@ -418,6 +643,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
                     itemBuilder: (ctx, i) {
                       final item = _deleteQueue[i];
                       final checked = selectedKeys.contains(item.keyId);
+                      final sizeText =
+                          item.fileSize > 0 ? ' • ${_fmtBytes(item.fileSize)}' : '';
                       return CheckboxListTile(
                         value: checked,
                         onChanged: (v) {
@@ -433,8 +660,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
                             maxLines: 1, overflow: TextOverflow.ellipsis),
                         subtitle: Text(
                           item.backedUpOnPc && _mode == SwipeSourceMode.both
-                              ? '${item.subtitle} • Đã có trên PC'
-                              : item.subtitle,
+                              ? '${item.subtitle}$sizeText • Đã có trên PC'
+                              : '${item.subtitle}$sizeText',
                         ),
                       );
                     },
@@ -590,7 +817,9 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
                   style: const TextStyle(fontSize: 12, color: Colors.white70),
                 ),
                 Text(
-                  'Chờ xóa: ${_deleteQueue.length} (${_fmtBytes(queueBytes)})',
+                  queueBytes > 0
+                      ? 'Chờ xóa: ${_deleteQueue.length} (${_fmtBytes(queueBytes)})'
+                      : 'Chờ xóa: ${_deleteQueue.length}',
                   style: TextStyle(
                     fontSize: 12,
                     color: _deleteQueue.isNotEmpty
@@ -678,103 +907,155 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
     final card = _currentCard!;
     final nextCard =
         _cursorIndex + 1 < _deck.length ? _deck[_cursorIndex + 1] : null;
-    final dx = _dragOffset.dx;
-    final dy = _dragOffset.dy;
-    final angle = (dx / 320) * 0.18;
-
-    String? stampText;
-    Color stampColor = Colors.transparent;
-    double stampOpacity = 0;
-
-    if (dx > 30) {
-      stampText = 'GIỮ LẠI';
-      stampColor = AppTheme.success;
-      stampOpacity = ((dx - 30) / 90).clamp(0.0, 1.0);
-    } else if (dx < -30) {
-      stampText = 'XÓA';
-      stampColor = AppTheme.danger;
-      stampOpacity = ((-dx - 30) / 90).clamp(0.0, 1.0);
-    } else if (dy < -40 && card.localAsset != null) {
-      stampText = 'ĐẨY LÊN PC';
-      stampColor = AppTheme.cyan;
-      stampOpacity = ((-dy - 40) / 90).clamp(0.0, 1.0);
-    }
+    final thirdCard =
+        _cursorIndex + 2 < _deck.length ? _deck[_cursorIndex + 2] : null;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
       child: Stack(
         alignment: Alignment.center,
         children: [
-          if (nextCard != null)
-            Transform.scale(
-              scale: 0.94,
-              child: Opacity(
-                opacity: 0.65,
-                child: _CardSurface(card: nextCard, api: _api),
+          // 3rd card at the back
+          if (thirdCard != null)
+            Transform.translate(
+              offset: const Offset(0, 24),
+              child: Transform.scale(
+                scale: 0.87,
+                child: Opacity(
+                  opacity: 0.5,
+                  child: RepaintBoundary(
+                    child: _CardSurface(
+                      key: ValueKey(thirdCard.keyId),
+                      card: thirdCard,
+                      api: _api,
+                      predecodedBytes: _decodedThumbMemory[thirdCard.keyId],
+                    ),
+                  ),
+                ),
               ),
             ),
-          GestureDetector(
-            onPanStart: (_) => setState(() => _isDragging = true),
-            onPanUpdate: (d) {
-              setState(() => _dragOffset += d.delta);
-            },
-            onPanEnd: (d) {
-              setState(() => _isDragging = false);
-              if (_dragOffset.dx > 110) {
-                _commitKeep();
-              } else if (_dragOffset.dx < -110) {
-                _commitQueueDelete();
-              } else if (_dragOffset.dy < -110 && card.localAsset != null) {
-                _commitSwipeUpUpload();
-              } else {
-                setState(() => _dragOffset = Offset.zero);
-              }
-            },
-            child: AnimatedContainer(
-              duration: _isDragging
-                  ? Duration.zero
-                  : const Duration(milliseconds: 220),
-              curve: Curves.easeOut,
-              transform: Matrix4.identity()
-                ..translateByDouble(_dragOffset.dx, _dragOffset.dy, 0, 1)
-                ..rotateZ(angle),
-              child: Stack(
-                children: [
-                  _CardSurface(
-                    card: card,
-                    api: _api,
-                    glowColor: stampOpacity > 0.1
-                        ? stampColor.withValues(alpha: stampOpacity * 0.7)
-                        : null,
+
+          // 2nd card: smoothly rises & scales up as top card drags away
+          if (nextCard != null)
+            ValueListenableBuilder<Offset>(
+              valueListenable: _dragOffset,
+              builder: (ctx, offset, child) {
+                final progress = (offset.distance / 160.0).clamp(0.0, 1.0);
+                final scale = 0.93 + (0.07 * progress);
+                final dy = 16.0 * (1.0 - progress);
+                final opacity = 0.78 + (0.22 * progress);
+                return Transform.translate(
+                  offset: Offset(0, dy),
+                  child: Transform.scale(
+                    scale: scale,
+                    child: Opacity(opacity: opacity, child: child),
                   ),
-                  if (stampText != null && stampOpacity > 0.05)
-                    Positioned(
-                      top: 28,
-                      left: dx < 0 ? null : 24,
-                      right: dx < 0 ? 24 : null,
-                      child: Opacity(
-                        opacity: stampOpacity,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.55),
-                            border: Border.all(color: stampColor, width: 3),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            stampText,
-                            style: TextStyle(
-                              color: stampColor,
-                              fontSize: 22,
-                              fontWeight: FontWeight.w900,
-                              letterSpacing: 1.5,
+                );
+              },
+              child: RepaintBoundary(
+                child: _CardSurface(
+                  key: ValueKey(nextCard.keyId),
+                  card: nextCard,
+                  api: _api,
+                  predecodedBytes: _decodedThumbMemory[nextCard.keyId],
+                ),
+              ),
+            ),
+
+          // Top interactive card: zero setState during drag/fly-off!
+          GestureDetector(
+            onPanStart: _onPanStart,
+            onPanUpdate: _onPanUpdate,
+            onPanEnd: _onPanEnd,
+            child: ValueListenableBuilder<Offset>(
+              valueListenable: _dragOffset,
+              builder: (ctx, offset, child) {
+                final screenW = MediaQuery.sizeOf(ctx).width;
+                final angle = (offset.dx / (screenW * 1.6)).clamp(-0.35, 0.35);
+
+                String? stampText;
+                Color stampColor = Colors.transparent;
+                double stampOpacity = 0;
+
+                if (offset.dx > 28) {
+                  stampText = 'GIỮ LẠI';
+                  stampColor = AppTheme.success;
+                  stampOpacity = ((offset.dx - 28) / 85).clamp(0.0, 1.0);
+                } else if (offset.dx < -28) {
+                  stampText = 'XÓA';
+                  stampColor = AppTheme.danger;
+                  stampOpacity = ((-offset.dx - 28) / 85).clamp(0.0, 1.0);
+                } else if (offset.dy < -36 && card.localAsset != null) {
+                  stampText = 'ĐẨY LÊN PC';
+                  stampColor = AppTheme.cyan;
+                  stampOpacity = ((-offset.dy - 36) / 85).clamp(0.0, 1.0);
+                }
+
+                return Transform.translate(
+                  offset: offset,
+                  child: Transform.rotate(
+                    angle: angle,
+                    alignment: Alignment.bottomCenter,
+                    child: Stack(
+                      children: [
+                        child!,
+                        if (stampOpacity > 0.04)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(24),
+                                  border: Border.all(
+                                    color: stampColor.withValues(
+                                        alpha: stampOpacity * 0.85),
+                                    width: 3.5,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
+                        if (stampText != null && stampOpacity > 0.04)
+                          Positioned(
+                            top: 28,
+                            left: offset.dx < 0 ? null : 24,
+                            right: offset.dx < 0 ? 24 : null,
+                            child: IgnorePointer(
+                              child: Opacity(
+                                opacity: stampOpacity,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 14, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.6),
+                                    border:
+                                        Border.all(color: stampColor, width: 3),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    stampText,
+                                    style: TextStyle(
+                                      color: stampColor,
+                                      fontSize: 22,
+                                      fontWeight: FontWeight.w900,
+                                      letterSpacing: 1.5,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
-                ],
+                  ),
+                );
+              },
+              child: RepaintBoundary(
+                child: _CardSurface(
+                  key: ValueKey(card.keyId),
+                  card: card,
+                  api: _api,
+                  predecodedBytes: _decodedThumbMemory[card.keyId],
+                ),
               ),
             ),
           ),
@@ -794,7 +1075,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
             icon: Icons.close_rounded,
             color: AppTheme.danger,
             size: 60,
-            onTap: _commitQueueDelete,
+            onTap: () => _triggerButtonAction(_SwipeAction.delete),
             tooltip: 'Vuốt trái: Xóa',
           ),
           _CircleSwipeButton(
@@ -809,14 +1090,14 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen> {
               icon: Icons.cloud_upload_rounded,
               color: AppTheme.cyan,
               size: 46,
-              onTap: _commitSwipeUpUpload,
+              onTap: () => _triggerButtonAction(_SwipeAction.upload),
               tooltip: 'Vuốt lên: Đẩy lên PC',
             ),
           _CircleSwipeButton(
             icon: Icons.favorite_rounded,
             color: AppTheme.success,
             size: 60,
-            onTap: _commitKeep,
+            onTap: () => _triggerButtonAction(_SwipeAction.keep),
             tooltip: 'Vuốt phải: Giữ',
           ),
         ],
@@ -875,12 +1156,13 @@ class _CircleSwipeButton extends StatelessWidget {
 class _CardSurface extends StatelessWidget {
   final _ReviewCard card;
   final ApiClient? api;
-  final Color? glowColor;
+  final Uint8List? predecodedBytes;
 
   const _CardSurface({
+    super.key,
     required this.card,
     required this.api,
-    this.glowColor,
+    this.predecodedBytes,
   });
 
   @override
@@ -892,8 +1174,8 @@ class _CardSurface extends StatelessWidget {
         color: AppTheme.surface,
         borderRadius: BorderRadius.circular(24),
         border: Border.all(
-          color: glowColor ?? Colors.white.withValues(alpha: 0.12),
-          width: glowColor != null ? 3 : 1,
+          color: Colors.white.withValues(alpha: 0.12),
+          width: 1,
         ),
         boxShadow: [
           BoxShadow(
@@ -914,10 +1196,17 @@ class _CardSurface extends StatelessWidget {
                   : api!.fileUrl(card.cloudMedia!.id),
               httpHeaders: api!.authHeaders,
               fit: BoxFit.cover,
+              fadeInDuration: const Duration(milliseconds: 120),
               placeholder: (_, _) =>
                   const Center(child: CircularProgressIndicator()),
               errorWidget: (_, _, _) =>
                   const Center(child: Icon(Icons.broken_image, size: 48)),
+            )
+          else if (predecodedBytes != null)
+            Image.memory(
+              predecodedBytes!,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
             )
           else if (card.localAsset != null)
             _LocalAssetPreview(asset: card.localAsset!)
@@ -1045,8 +1334,8 @@ class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
   void initState() {
     super.initState();
     _future = widget.asset.thumbnailDataWithSize(
-      const ThumbnailSize(900, 1200),
-      quality: 85,
+      const ThumbnailSize(720, 960),
+      quality: 82,
     );
   }
 
@@ -1055,8 +1344,8 @@ class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.asset.id != widget.asset.id) {
       _future = widget.asset.thumbnailDataWithSize(
-        const ThumbnailSize(900, 1200),
-        quality: 85,
+        const ThumbnailSize(720, 960),
+        quality: 82,
       );
     }
   }
@@ -1073,7 +1362,11 @@ class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
         if (bytes == null) {
           return const Center(child: Icon(Icons.broken_image, size: 48));
         }
-        return Image.memory(bytes, fit: BoxFit.cover);
+        return Image.memory(
+          bytes,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+        );
       },
     );
   }
