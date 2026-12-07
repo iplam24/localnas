@@ -27,6 +27,7 @@
 
     // Network & Admin state
     netInfo: null,
+    tunnelStatus: null,
     lastQrToken: "",
     selectedVaultPaths: [],
     availableDrives: [],
@@ -230,12 +231,14 @@
     } else if (view === "drive") {
       loadDriveFolder(state.currentFolderId);
     } else if (view === "shares") {
+      loadTunnelStatus();
       loadSharesManager();
     } else if (view === "admin") {
       loadDrives();
       loadStats();
       loadTokens();
       loadNetworkInfo();
+      loadTunnelStatus();
     }
   }
 
@@ -261,6 +264,7 @@
         loadGallery(true),
         loadStats(),
         loadNetworkInfo(),
+        loadTunnelStatus(),
         loadDrives(),
         loadSharesBadge(),
         loadFolderBadge(),
@@ -306,6 +310,7 @@
         loadGallery(true),
         loadStats(),
         loadNetworkInfo(),
+        loadTunnelStatus(),
         loadDrives(),
         loadSharesBadge(),
         loadFolderBadge(),
@@ -748,7 +753,44 @@
       $("share-open-url-btn").href = $("share-full-url").value.trim() || "#";
     });
 
-    $("refresh-shares-btn").addEventListener("click", loadSharesManager);
+    $("refresh-shares-btn").addEventListener("click", () => {
+      loadTunnelStatus();
+      loadSharesManager();
+    });
+
+    $("shares-tunnel-toggle-btn").addEventListener("click", togglePublicTunnel);
+    $("admin-tunnel-toggle-btn").addEventListener("click", togglePublicTunnel);
+    $("share-enable-public-btn").addEventListener("click", async () => {
+      await togglePublicTunnel();
+      if (state.shareResultId && state.shareResultToken) {
+        await showShareResultPanel(state.shareResultId, state.shareResultToken);
+      }
+    });
+
+    $("tunnel-config-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const customPublicUrl = $("tunnel-custom-url").value.trim();
+      const shareOnly = $("tunnel-share-only").checked;
+      const msg = $("tunnel-msg");
+      msg.textContent = "Đang lưu cấu hình Public Internet...";
+      msg.style.color = "var(--muted)";
+      const res = await apiFetch("/api/tunnel/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customPublicUrl, shareOnly }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        msg.textContent = data.error || "Lưu thất bại.";
+        msg.style.color = "#f87171";
+        return;
+      }
+      state.tunnelStatus = data;
+      renderTunnelStatus();
+      msg.textContent = "Đã lưu cấu hình Public Internet.";
+      msg.style.color = "#34d399";
+      toast("Đã cập nhật cấu hình Public Internet!", "ok");
+    });
 
     // Close modals
     document.querySelectorAll(".modal-close").forEach((btn) => {
@@ -1423,7 +1465,102 @@
   }
 
   function getRecommendedShareOrigin() {
-    return state.netInfo?.tailscaleUrl || state.netInfo?.recommendedUrl || window.location.origin;
+    return state.tunnelStatus?.effectivePublicUrl || state.netInfo?.tailscaleUrl || state.netInfo?.recommendedUrl || window.location.origin;
+  }
+
+  async function loadTunnelStatus() {
+    try {
+      const res = await apiFetch("/api/tunnel/status");
+      if (!res.ok) return;
+      state.tunnelStatus = await res.json();
+      renderTunnelStatus();
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderTunnelStatus() {
+    const t = state.tunnelStatus;
+    const activeUrl = t?.effectivePublicUrl || null;
+    const isRunning = !!activeUrl;
+
+    const banner = $("shares-tunnel-banner");
+    if (banner) {
+      banner.classList.toggle("online", isRunning);
+      $("shares-tunnel-dot").className = `status-dot ${isRunning ? "ok" : "off"}`;
+      $("shares-tunnel-title").textContent = isRunning
+        ? `Public Internet đang bật: ${activeUrl}`
+        : "Chia sẻ Public Internet đang tắt";
+      $("shares-tunnel-sub").textContent = isRunning
+        ? "Mọi link chia sẻ /s/... gửi đi lúc này người lạ mở được ngay bằng 4G/Wi-Fi (không cần Tailscale)."
+        : "Link hiện dùng nội bộ / Tailscale. Bấm Bật Public Internet để cấp link công khai cho người ngoài.";
+      const sBtn = $("shares-tunnel-toggle-btn");
+      sBtn.textContent = t?.running ? "Tắt Public Internet" : "Bật Public Internet";
+      sBtn.className = t?.running ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+    }
+
+    const aDot = $("admin-tunnel-dot");
+    if (aDot) {
+      aDot.className = `status-dot ${isRunning ? "ok" : "off"}`;
+      $("admin-tunnel-status-text").textContent = isRunning
+        ? `Đang mở Public: ${activeUrl}`
+        : "Đang tắt (chỉ dùng nội bộ / Tailscale)";
+      const aBtn = $("admin-tunnel-toggle-btn");
+      aBtn.textContent = t?.running ? "Tắt Public" : "Bật Public Internet";
+      aBtn.className = t?.running ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+      if (t) {
+        $("tunnel-custom-url").value = t.customPublicUrl || "";
+        $("tunnel-share-only").checked = t.shareOnly !== false;
+      }
+    }
+
+    const cta = $("share-public-cta");
+    if (cta) {
+      cta.classList.toggle("online", isRunning);
+      $("share-public-cta-text").textContent = isRunning
+        ? "🌐 Link Public Internet đang bật — ai cũng mở được!"
+        : "⚠️ Đang dùng nội bộ/Tailscale — người ngoài không mở được.";
+      const mBtn = $("share-enable-public-btn");
+      mBtn.textContent = t?.running ? "Đang bật Public" : "Bật Public Internet";
+      mBtn.disabled = !!t?.running;
+      mBtn.classList.toggle("hidden", !!t?.running);
+    }
+  }
+
+  async function togglePublicTunnel() {
+    const running = !!state.tunnelStatus?.running;
+    const btns = [$("shares-tunnel-toggle-btn"), $("admin-tunnel-toggle-btn"), $("share-enable-public-btn")].filter(Boolean);
+    btns.forEach((b) => { b.disabled = true; });
+
+    try {
+      if (running) {
+        const res = await apiFetch("/api/tunnel/stop", { method: "POST" });
+        state.tunnelStatus = await res.json();
+        renderTunnelStatus();
+        toast("Đã tắt Public Tunnel.", "info");
+      } else {
+        toast("Đang khởi tạo đường hầm Public Internet (chờ vài giây)...");
+        const res = await apiFetch("/api/tunnel/start", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          toast(data.error || "Không mở được Public Tunnel.", "err");
+          if (data.status) {
+            state.tunnelStatus = data.status;
+            renderTunnelStatus();
+          }
+          return;
+        }
+        state.tunnelStatus = data;
+        renderTunnelStatus();
+        toast(`Đã mở Public Internet: ${data.effectivePublicUrl}`, "ok");
+      }
+      if (state.view === "shares") loadSharesManager();
+    } catch (err) {
+      toast(`Lỗi Public Tunnel: ${err.message}`, "err");
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
+      renderTunnelStatus();
+    }
   }
 
   function openShareModal({ mode = "create", editShare = null, targetType, targetId = null, mediaIds = [], defaultTitle = "" }) {
@@ -1472,6 +1609,7 @@
 
   async function showShareResultPanel(shareId, token) {
     $("share-result-panel").classList.remove("hidden");
+    renderTunnelStatus();
     const defaultOrigin = getRecommendedShareOrigin();
     const initialUrl = buildShareUrlWithOrigin(defaultOrigin, token);
     $("share-full-url").value = initialUrl;
@@ -1479,10 +1617,10 @@
 
     const chips = $("share-host-chips");
     chips.innerHTML = "";
-    const addChip = (label, origin, isTailscale = false) => {
+    const addChip = (label, origin, isGreen = false) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `net-chip${isTailscale ? " tailscale" : ""}`;
+      btn.className = `net-chip${isGreen ? " tailscale" : ""}`;
       btn.textContent = label;
       btn.addEventListener("click", async () => {
         const nextUrl = buildShareUrlWithOrigin(origin, token);
@@ -1493,8 +1631,11 @@
       chips.appendChild(btn);
     };
 
+    if (state.tunnelStatus?.effectivePublicUrl) {
+      addChip(`🌐 Public Internet: ${state.tunnelStatus.effectivePublicUrl}`, state.tunnelStatus.effectivePublicUrl, true);
+    }
     if (state.netInfo?.tailscaleUrl) {
-      addChip(`✓ Tailscale: ${state.netInfo.tailscaleUrl}`, state.netInfo.tailscaleUrl, true);
+      addChip(`Tailscale: ${state.netInfo.tailscaleUrl}`, state.netInfo.tailscaleUrl, !state.tunnelStatus?.effectivePublicUrl);
     }
     for (const lan of state.netInfo?.lanUrls || []) {
       addChip(`LAN: ${lan}`, lan);

@@ -105,6 +105,41 @@ class ChunkConflictException implements Exception {
   ChunkConflictException(this.expectedOffset);
 }
 
+class TunnelStatus {
+  final bool running;
+  final bool starting;
+  final String? tunnelUrl;
+  final String? customPublicUrl;
+  final String? effectivePublicUrl;
+  final bool shareOnly;
+  final String? lastError;
+
+  const TunnelStatus({
+    required this.running,
+    required this.starting,
+    this.tunnelUrl,
+    this.customPublicUrl,
+    this.effectivePublicUrl,
+    this.shareOnly = true,
+    this.lastError,
+  });
+
+  bool get hasPublicUrl =>
+      effectivePublicUrl != null && effectivePublicUrl!.isNotEmpty;
+
+  factory TunnelStatus.fromJson(Map<String, dynamic> json) {
+    return TunnelStatus(
+      running: (json['running'] as bool?) ?? false,
+      starting: (json['starting'] as bool?) ?? false,
+      tunnelUrl: json['tunnelUrl'] as String?,
+      customPublicUrl: json['customPublicUrl'] as String?,
+      effectivePublicUrl: json['effectivePublicUrl'] as String?,
+      shareOnly: (json['shareOnly'] as bool?) ?? true,
+      lastError: json['lastError'] as String?,
+    );
+  }
+}
+
 class ApiClient {
   final String baseUrl;
   final String token;
@@ -643,6 +678,44 @@ class ApiClient {
         ? dataUri.substring(prefix.length)
         : dataUri;
     return base64Decode(b64);
+  }
+
+  // ========== Public Tunnel Controls ==========
+
+  Future<TunnelStatus> getTunnelStatus() async {
+    final req = await _http.getUrl(_uri('/api/tunnel/status'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Lỗi kiểm tra Public Tunnel (${res.statusCode})');
+    }
+    return TunnelStatus.fromJson(jsonDecode(body) as Map<String, dynamic>);
+  }
+
+  Future<TunnelStatus> startPublicTunnel() async {
+    final req = await _http.postUrl(_uri('/api/tunnel/start'));
+    req.headers.set('X-Api-Key', token);
+    req.contentLength = 0;
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      final err = _extractError(body) ?? 'Không mở được Public Tunnel (${res.statusCode})';
+      throw HttpException(err);
+    }
+    return TunnelStatus.fromJson(jsonDecode(body) as Map<String, dynamic>);
+  }
+
+  Future<TunnelStatus> stopPublicTunnel() async {
+    final req = await _http.postUrl(_uri('/api/tunnel/stop'));
+    req.headers.set('X-Api-Key', token);
+    req.contentLength = 0;
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Không tắt được Public Tunnel (${res.statusCode})');
+    }
+    return TunnelStatus.fromJson(jsonDecode(body) as Map<String, dynamic>);
   }
 
   String? _extractError(String body) {

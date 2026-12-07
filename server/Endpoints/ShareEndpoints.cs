@@ -28,23 +28,28 @@ public sealed record UpdateShareRequest(
 
 public sealed record UnlockShareRequest(string Password);
 public sealed record OwnerDownloadZipRequest(List<long>? MediaIds = null, long? FolderId = null, string? Name = null);
+public sealed record UpdateTunnelConfigRequest(string? CustomPublicUrl = null, bool? ShareOnly = null);
 
 public static class ShareEndpoints
 {
     public static void MapShareEndpoints(this WebApplication app)
     {
         // ========== Authenticated Share Management ==========
-        app.MapGet("/api/shares", (HttpContext ctx, StorageGuard storage, AuthService auth, ShareService shares) =>
+        app.MapGet("/api/shares", (HttpContext ctx, StorageGuard storage, AuthService auth, ShareService shares, PublicTunnelService tunnel) =>
         {
             if (!storage.EnsureOnline())
                 return Results.Json(new { error = "Storage offline: vault marker missing" }, statusCode: 503);
             if (!auth.IsAuthorized(ctx))
                 return Results.Unauthorized();
 
-            return Results.Ok(new { shares = shares.ListShares() });
+            return Results.Ok(new
+            {
+                shares = shares.ListShares(),
+                publicBaseUrl = tunnel.GetPublicBaseUrl()
+            });
         });
 
-        app.MapPost("/api/shares", (CreateShareRequest req, HttpContext ctx, StorageGuard storage, AuthService auth, ShareService shares) =>
+        app.MapPost("/api/shares", (CreateShareRequest req, HttpContext ctx, StorageGuard storage, AuthService auth, ShareService shares, PublicTunnelService tunnel) =>
         {
             if (!storage.EnsureOnline())
                 return Results.Json(new { error = "Storage offline: vault marker missing" }, statusCode: 503);
@@ -62,7 +67,12 @@ public static class ShareEndpoints
                     req.Password,
                     req.ExpiresInHours,
                     req.AllowDownload);
-                return Results.Ok(new { share = created, sharePath = $"/s/{created.Token}" });
+                return Results.Ok(new
+                {
+                    share = created,
+                    sharePath = $"/s/{created.Token}",
+                    publicBaseUrl = tunnel.GetPublicBaseUrl()
+                });
             }
             catch (ArgumentException ex)
             {
@@ -140,6 +150,58 @@ public static class ShareEndpoints
                 ? req.Name!
                 : (req.FolderId is long fid ? FolderEndpoints.GetFolderSummary(conn, fid)?.Name ?? "folder" : "upanh-files");
             return ShareService.BuildTempZipResult(entries, title);
+        });
+
+        // ========== Public Tunnel Controls (Web + Mobile) ==========
+        app.MapGet("/api/tunnel/status", (HttpContext ctx, AuthService auth, PublicTunnelService tunnel) =>
+        {
+            if (!auth.IsAuthorized(ctx))
+                return Results.Unauthorized();
+
+            return Results.Ok(tunnel.GetStatus());
+        });
+
+        app.MapPost("/api/tunnel/start", async (HttpContext ctx, AuthService auth, PublicTunnelService tunnel, CancellationToken ct) =>
+        {
+            if (!auth.IsAuthorized(ctx))
+                return Results.Unauthorized();
+
+            var localPort = ctx.Connection.LocalPort > 0
+                ? ctx.Connection.LocalPort
+                : (ctx.Request.Host.Port ?? 9800);
+            var status = await tunnel.StartQuickTunnelAsync(localPort, ct);
+            if (!status.Running)
+            {
+                return Results.Json(new
+                {
+                    error = status.LastError ?? "Không khởi động được Public Tunnel.",
+                    status
+                }, statusCode: 500);
+            }
+            return Results.Ok(status);
+        });
+
+        app.MapPost("/api/tunnel/stop", (HttpContext ctx, AuthService auth, PublicTunnelService tunnel) =>
+        {
+            if (!auth.IsAuthorized(ctx))
+                return Results.Unauthorized();
+
+            return Results.Ok(tunnel.StopQuickTunnel());
+        });
+
+        app.MapPost("/api/tunnel/config", (UpdateTunnelConfigRequest req, HttpContext ctx, AuthService auth, PublicTunnelService tunnel) =>
+        {
+            if (!auth.IsAuthorized(ctx))
+                return Results.Unauthorized();
+
+            try
+            {
+                return Results.Ok(tunnel.UpdateConfig(req.CustomPublicUrl, req.ShareOnly));
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
         });
 
         // ========== Public Share Viewer & Endpoints ==========

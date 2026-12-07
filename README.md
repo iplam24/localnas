@@ -53,6 +53,7 @@ Thiết kế tập trung vào 3 tiêu chí: **siêu nhẹ RAM (~40–85MB lúc c
   - Hỗ trợ chia sẻ **1 ảnh/file**, **nhiều mục đã chọn (bộ sưu tập)** hoặc **cả thư mục Drive** (người nhận duyệt được các thư mục con).
   - Tùy chọn **đặt mật khẩu**, **thời hạn tự hủy** (`24 giờ` / `7 ngày` / `30 ngày` / vĩnh viễn), **bật/tắt quyền tải xuống**, **tải toàn bộ `.zip`**, chip chọn nhanh link Tailscale / LAN và **mã QR mở nhanh**.
   - Trang **Đã chia sẻ** thống kê lượt xem, lượt tải, bật/tắt nhanh hoặc thu hồi link bất kỳ lúc nào.
+  - **Chia sẻ Public Internet 1 chạm (không cần Tailscale)**: bật **Cloudflare Quick Tunnel** (`https://*.trycloudflare.com`) trực tiếp từ Web hoặc Mobile để gửi link cho bất kỳ ai qua Zalo/Messenger/4G. Server tự chặn trang Quản trị (`403`) từ Internet và chỉ cho phép truy cập đúng trang chia sẻ `/s/...`.
 - Tab **Quản trị & Ổ cứng**: Multi-Drive Pool (tự tràn khi đầy ổ), theo dõi dung lượng & RAM, QR ghép nối Tailscale, token thiết bị, tạo lại thumbnail, đổi mật khẩu.
 
 ### App Android (`UpAnh v2.0 VIP`)
@@ -200,6 +201,7 @@ Tham số hỗ trợ:
 | | `POST /api/folders/{id}/items` | Thêm / gỡ (`.../items/remove`) file vào thư mục Drive |
 | **Chia sẻ (/s)** | `GET / POST / PATCH / DELETE /api/shares` | Tạo, sửa, bật/tắt hoặc xóa liên kết chia sẻ công khai |
 | | `GET /api/shares/{id}/qr` | Tạo mã QR dẫn thẳng tới link chia sẻ `/s/{token}` |
+| | `GET / POST /api/tunnel/*` | Bật/tắt & cấu hình Cloudflare Quick Tunnel (`status`, `start`, `stop`, `config`) |
 | | `GET /s/{token}` | Trang xem chia sẻ công khai (không cần đăng nhập tài khoản) |
 | | `GET /api/public/shares/{token}` | API lấy thông tin share, mở khóa mật khẩu (`/unlock`), xem ảnh & tải `/zip` |
 | **Admin** | `GET /api/admin/drives` | Liệt kê ổ đĩa sẵn sàng trên PC & trạng thái Multi-Drive Pool |

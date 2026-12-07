@@ -630,39 +630,20 @@ class _GalleryScreenState extends State<GalleryScreen> {
                         ClipRRect(
                           borderRadius: BorderRadius.circular(10),
                           child: Image.asset('assets/logo.png',
-                              width: 32, height: 32),
+                              width: 30, height: 30),
                         ),
                         const SizedBox(width: 10),
-                        const Text('Thư viện Cloud',
-                            style: TextStyle(fontWeight: FontWeight.w700)),
+                        const Expanded(
+                          child: Text(
+                            'UpAnh Cloud',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
                       ],
                     ),
               actions: [
-                IconButton(
-                  tooltip: 'Thư mục Drive',
-                  icon: const Icon(Icons.folder_shared_outlined),
-                  onPressed: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => DriveScreen(config: widget.config),
-                      ),
-                    );
-                  },
-                ),
-                IconButton(
-                  tooltip: 'Liên kết đã chia sẻ',
-                  icon: const Icon(Icons.link_rounded),
-                  onPressed: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => DriveScreen(
-                          config: widget.config,
-                          initialTab: 1,
-                        ),
-                      ),
-                    );
-                  },
-                ),
                 IconButton(
                   icon: Icon(_showSearch ? Icons.close : Icons.search),
                   onPressed: () {
@@ -691,6 +672,42 @@ class _GalleryScreenState extends State<GalleryScreen> {
         children: [
           Column(
             children: [
+              // Clean Drive & Public Share Shortcut Bar (zero overlap with AppBar title)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: _QuickNavCard(
+                        icon: Icons.folder_copy_rounded,
+                        label: 'Thư mục Drive',
+                        accentColor: AppTheme.indigo,
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => DriveScreen(config: widget.config),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _QuickNavCard(
+                        icon: Icons.public_rounded,
+                        label: 'Chia sẻ Public',
+                        accentColor: AppTheme.cyan,
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => DriveScreen(
+                              config: widget.config,
+                              initialTab: 1,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               // Filter Chips Bar
               SizedBox(
                 height: 46,
@@ -1204,6 +1221,57 @@ class _GalleryScreenState extends State<GalleryScreen> {
           ),
         const SliverToBoxAdapter(child: SizedBox(height: 84)),
       ],
+    );
+  }
+}
+
+class _QuickNavCard extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color accentColor;
+  final VoidCallback onTap;
+
+  const _QuickNavCard({
+    required this.icon,
+    required this.label,
+    required this.accentColor,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: AppTheme.surface2,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: accentColor.withValues(alpha: 0.35)),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 18, color: accentColor),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -247,6 +247,21 @@
 
       <!-- Shared Links Manager View -->
       <main id="view-shares" class="main-content hidden">
+        <div id="shares-tunnel-banner" class="tunnel-banner">
+          <div class="tunnel-banner-left">
+            <span id="shares-tunnel-dot" class="status-dot off"></span>
+            <div>
+              <strong id="shares-tunnel-title">Chia sẻ Public Internet đang tắt</strong>
+              <div id="shares-tunnel-sub" class="muted" style="font-size:12.5px">
+                Link hiện dùng IP nội bộ / Tailscale. Bật Public Internet để người lạ xem qua 4G/Wi-Fi mà không cần cài Tailscale.
+              </div>
+            </div>
+          </div>
+          <div class="tunnel-banner-actions">
+            <button id="shares-tunnel-toggle-btn" class="btn btn-primary btn-sm" type="button">Bật Public Internet</button>
+          </div>
+        </div>
+
         <div class="toolbar">
           <div class="muted">Quản lý tất cả liên kết chia sẻ công khai đang hoạt động hoặc đã hết hạn.</div>
           <button id="refresh-shares-btn" class="btn btn-ghost btn-sm" type="button">Làm mới</button>
@@ -372,6 +387,33 @@
               <input id="new-pass" type="password" required minlength="4" />
               <button type="submit" class="btn btn-primary">Cập nhật mật khẩu</button>
               <p id="pass-msg" class="small-msg"></p>
+            </form>
+          </section>
+
+          <!-- Public Internet Sharing (Cloudflare Quick Tunnel) -->
+          <section class="card card-wide">
+            <div class="card-head-row">
+              <div>
+                <h2>Chia sẻ Public ra Internet (không cần Tailscale)</h2>
+                <p class="muted" style="margin:0">Tự động mở đường hầm HTTPS công khai (Cloudflare Quick Tunnel) cho link chia sẻ <code>/s/...</code>, đồng thời tự động chặn người lạ truy cập trang Quản trị.</p>
+              </div>
+              <button id="admin-tunnel-toggle-btn" class="btn btn-primary btn-sm" type="button">Bật Public Internet</button>
+            </div>
+            <div class="tunnel-status-box">
+              <span id="admin-tunnel-dot" class="status-dot off"></span>
+              <span id="admin-tunnel-status-text">Đang tắt (chỉ dùng nội bộ / Tailscale)</span>
+            </div>
+            <form id="tunnel-config-form" class="stack-form" style="margin-top:12px">
+              <label for="tunnel-custom-url">Domain công khai cố định (tùy chọn, nếu bạn gắn Cloudflare Named Tunnel / Nginx riêng)</label>
+              <div class="vault-input-row">
+                <input id="tunnel-custom-url" type="url" placeholder="https://anh.tenmiencuaban.com (để trống nếu dùng Quick Tunnel miễn phí)" />
+                <button type="submit" class="btn btn-soft">Lưu cấu hình</button>
+              </div>
+              <label class="checkbox-row">
+                <input id="tunnel-share-only" type="checkbox" checked />
+                <span>Chỉ mở trang chia sẻ <code>/s/...</code> qua mạng Public Internet (khuyến nghị: chặn trang Quản trị &amp; Thư viện cá nhân)</span>
+              </label>
+              <p id="tunnel-msg" class="small-msg"></p>
             </form>
           </section>
         </div>
@@ -523,6 +565,10 @@
 
       <!-- Share Link & QR Result -->
       <div id="share-result-panel" class="share-result-panel hidden">
+        <div id="share-public-cta" class="tunnel-inline-cta">
+          <span id="share-public-cta-text" class="muted" style="font-size:12px">Đang dùng link nội bộ / Tailscale.</span>
+          <button id="share-enable-public-btn" class="btn btn-primary btn-sm" type="button">Bật Public Internet</button>
+        </div>
         <div class="share-url-label">Đường dẫn chia sẻ:</div>
         <div class="share-url-row">
           <input id="share-full-url" type="text" readonly />
@@ -533,7 +579,7 @@
         <div id="share-qr-box" class="share-qr-box hidden">
           <img id="share-qr-img" alt="QR Link chia sẻ" />
           <div class="muted" style="font-size:12px">
-            Quét mã QR bằng camera điện thoại để mở trang chia sẻ ngay lập tức (qua Tailscale hoặc mạng LAN đang chọn).
+            Quét mã QR bằng camera điện thoại để mở trang chia sẻ ngay lập tức (dùng được qua Public Internet, Tailscale hoặc LAN).
           </div>
         </div>
       </div>

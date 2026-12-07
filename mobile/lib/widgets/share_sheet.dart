@@ -69,6 +69,9 @@ class _ShareLinkSheetState extends State<_ShareLinkSheet> {
   String? _error;
 
   ShareLinkModel? _result;
+  TunnelStatus? _tunnel;
+  bool _togglingTunnel = false;
+  bool _usePublicBase = true;
   Uint8List? _qrBytes;
   bool _loadingQr = false;
 
@@ -89,6 +92,67 @@ class _ShareLinkSheetState extends State<_ShareLinkSheet> {
       _urlCtrl.text = _buildShareUrl(ex.token);
       _loadQr(ex.id, _urlCtrl.text);
     }
+    _fetchTunnelStatus();
+  }
+
+  Future<void> _fetchTunnelStatus() async {
+    final api = ApiClient(
+      baseUrl: widget.config.serverUrl,
+      token: widget.config.deviceToken,
+    );
+    try {
+      final status = await api.getTunnelStatus();
+      if (!mounted) return;
+      setState(() => _tunnel = status);
+      if (_result != null) {
+        final nextUrl = _buildShareUrl(_result!.token);
+        _urlCtrl.text = nextUrl;
+        await _loadQr(_result!.id, nextUrl);
+      }
+    } catch (_) {
+    } finally {
+      api.close();
+    }
+  }
+
+  Future<void> _enablePublicTunnel() async {
+    if (_togglingTunnel) return;
+    setState(() => _togglingTunnel = true);
+    final api = ApiClient(
+      baseUrl: widget.config.serverUrl,
+      token: widget.config.deviceToken,
+    );
+    try {
+      final status = await api.startPublicTunnel();
+      if (!mounted) return;
+      setState(() {
+        _tunnel = status;
+        _usePublicBase = true;
+      });
+      if (_result != null) {
+        final nextUrl = _buildShareUrl(_result!.token);
+        _urlCtrl.text = nextUrl;
+        await _loadQr(_result!.id, nextUrl);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Đã mở Public Internet: ${status.effectivePublicUrl ?? ""}',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Không bật được Public Internet: $e')),
+        );
+      }
+    } finally {
+      api.close();
+      if (mounted) setState(() => _togglingTunnel = false);
+    }
   }
 
   @override
@@ -101,7 +165,11 @@ class _ShareLinkSheetState extends State<_ShareLinkSheet> {
   }
 
   String _buildShareUrl(String token) {
-    final base = widget.config.serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final publicBase = _tunnel?.effectivePublicUrl;
+    final rawBase = (_usePublicBase && publicBase != null && publicBase.isNotEmpty)
+        ? publicBase
+        : widget.config.serverUrl;
+    final base = rawBase.trim().replaceAll(RegExp(r'/+$'), '');
     return '$base/s/$token';
   }
 
@@ -368,11 +436,98 @@ class _ShareLinkSheetState extends State<_ShareLinkSheet> {
 
             if (_result != null) ...[
               const Divider(height: 26),
-              const Text(
-                'Đường dẫn chia sẻ (người nhận không cần tài khoản):',
-                style: TextStyle(fontSize: 12, color: Colors.white70),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: (_tunnel?.hasPublicUrl ?? false)
+                      ? AppTheme.success.withValues(alpha: 0.14)
+                      : AppTheme.warning.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: (_tunnel?.hasPublicUrl ?? false)
+                        ? AppTheme.success.withValues(alpha: 0.45)
+                        : AppTheme.warning.withValues(alpha: 0.45),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          (_tunnel?.hasPublicUrl ?? false)
+                              ? Icons.public_rounded
+                              : Icons.vpn_lock_rounded,
+                          size: 18,
+                          color: (_tunnel?.hasPublicUrl ?? false)
+                              ? AppTheme.success
+                              : AppTheme.warning,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            (_tunnel?.hasPublicUrl ?? false)
+                                ? 'Link Public Internet — ai cũng mở được (không cần Tailscale)'
+                                : 'Đang dùng link nội bộ Tailscale — người ngoài sẽ không mở được',
+                            style: const TextStyle(
+                                fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (_tunnel == null || !_tunnel!.hasPublicUrl) ...[
+                      const SizedBox(height: 8),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppTheme.cyan,
+                          foregroundColor: Colors.black,
+                        ),
+                        onPressed:
+                            _togglingTunnel ? null : _enablePublicTunnel,
+                        icon: _togglingTunnel
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.black),
+                              )
+                            : const Icon(Icons.public_rounded, size: 18),
+                        label: Text(_togglingTunnel
+                            ? 'Đang mở đường hầm Public (~3s)...'
+                            : 'Bật Public Internet ngay (không cần Tailscale)'),
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          ChoiceChip(
+                            label: const Text('Public Internet'),
+                            selected: _usePublicBase,
+                            onSelected: (_) {
+                              setState(() => _usePublicBase = true);
+                              final u = _buildShareUrl(_result!.token);
+                              _urlCtrl.text = u;
+                              _loadQr(_result!.id, u);
+                            },
+                          ),
+                          ChoiceChip(
+                            label: const Text('Tailscale nội bộ'),
+                            selected: !_usePublicBase,
+                            onSelected: (_) {
+                              setState(() => _usePublicBase = false);
+                              final u = _buildShareUrl(_result!.token);
+                              _urlCtrl.text = u;
+                              _loadQr(_result!.id, u);
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               TextField(
                 controller: _urlCtrl,
                 readOnly: true,

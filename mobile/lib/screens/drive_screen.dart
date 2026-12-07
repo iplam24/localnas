@@ -60,6 +60,8 @@ class _DriveScreenState extends State<DriveScreen>
 
   // Shares Manager state
   List<ShareLinkModel> _shares = [];
+  TunnelStatus? _tunnel;
+  bool _togglingTunnel = false;
   bool _loadingShares = true;
   String? _sharesError;
 
@@ -118,10 +120,14 @@ class _DriveScreenState extends State<DriveScreen>
       _sharesError = null;
     });
     try {
-      final list = await _api.fetchShares();
+      final results = await Future.wait([
+        _api.fetchShares(),
+        _api.getTunnelStatus().catchError((_) => const TunnelStatus(running: false, starting: false)),
+      ]);
       if (mounted) {
         setState(() {
-          _shares = list;
+          _shares = results[0] as List<ShareLinkModel>;
+          _tunnel = results[1] as TunnelStatus;
           _loadingShares = false;
         });
       }
@@ -132,6 +138,33 @@ class _DriveScreenState extends State<DriveScreen>
           _sharesError = e.toString();
         });
       }
+    }
+  }
+
+  Future<void> _toggleTunnel() async {
+    if (_togglingTunnel) return;
+    setState(() => _togglingTunnel = true);
+    try {
+      final next = (_tunnel?.running ?? false)
+          ? await _api.stopPublicTunnel()
+          : await _api.startPublicTunnel();
+      if (mounted) {
+        setState(() => _tunnel = next);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(next.hasPublicUrl
+                ? 'Đã bật Public Internet: ${next.effectivePublicUrl}'
+                : 'Đã tắt Public Internet.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Lỗi Public Tunnel: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _togglingTunnel = false);
     }
   }
 
@@ -341,7 +374,11 @@ class _DriveScreenState extends State<DriveScreen>
   }
 
   String _shareUrl(String token) {
-    final base = widget.config.serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final publicBase = _tunnel?.effectivePublicUrl;
+    final rawBase = (publicBase != null && publicBase.isNotEmpty)
+        ? publicBase
+        : widget.config.serverUrl;
+    final base = rawBase.trim().replaceAll(RegExp(r'/+$'), '');
     return '$base/s/$token';
   }
 
@@ -930,13 +967,91 @@ class _DriveScreenState extends State<DriveScreen>
         ),
       );
     }
+    final hasPublic = _tunnel?.hasPublicUrl ?? false;
+    final bannerWidget = Container(
+      margin: const EdgeInsets.fromLTRB(14, 12, 14, 4),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: hasPublic
+            ? AppTheme.success.withValues(alpha: 0.14)
+            : AppTheme.surface2,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: hasPublic
+              ? AppTheme.success.withValues(alpha: 0.45)
+              : Colors.white.withValues(alpha: 0.1),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                hasPublic ? Icons.public_rounded : Icons.vpn_lock_rounded,
+                color: hasPublic ? AppTheme.success : AppTheme.warning,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      hasPublic
+                          ? 'Public Internet ĐANG BẬT'
+                          : 'Public Internet đang tắt',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    Text(
+                      hasPublic
+                          ? _tunnel!.effectivePublicUrl!
+                          : 'Bật để mọi người mở link bằng 4G/Wi-Fi mà không cần cài Tailscale.',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          const TextStyle(fontSize: 12, color: Colors.white70),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor:
+                  (_tunnel?.running ?? false) ? AppTheme.danger : AppTheme.cyan,
+              foregroundColor:
+                  (_tunnel?.running ?? false) ? Colors.white : Colors.black,
+            ),
+            onPressed: _togglingTunnel ? null : _toggleTunnel,
+            icon: _togglingTunnel
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon((_tunnel?.running ?? false)
+                    ? Icons.stop_rounded
+                    : Icons.public_rounded),
+            label: Text(_togglingTunnel
+                ? 'Đang xử lý...'
+                : (_tunnel?.running ?? false)
+                    ? 'Tắt Public Internet'
+                    : 'Bật Public Internet ngay'),
+          ),
+        ],
+      ),
+    );
+
     if (_shares.isEmpty) {
       return RefreshIndicator(
         onRefresh: _loadShares,
         child: ListView(
-          children: const [
-            SizedBox(
-              height: 320,
+          children: [
+            bannerWidget,
+            const SizedBox(
+              height: 260,
               child: Center(
                 child: Padding(
                   padding: EdgeInsets.all(24),
@@ -956,11 +1071,12 @@ class _DriveScreenState extends State<DriveScreen>
     return RefreshIndicator(
       onRefresh: _loadShares,
       child: ListView.separated(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
-        itemCount: _shares.length,
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 24),
+        itemCount: _shares.length + 1,
         separatorBuilder: (_, _) => const SizedBox(height: 10),
-        itemBuilder: (ctx, i) {
-          final s = _shares[i];
+        itemBuilder: (ctx, idx) {
+          if (idx == 0) return bannerWidget;
+          final s = _shares[idx - 1];
           final fullUrl = _shareUrl(s.token);
           final statusColor = !s.isActive
               ? AppTheme.danger
