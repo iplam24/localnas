@@ -1,8 +1,214 @@
-# localnas
+# localnas — UpAnh Personal Cloud & Mobile NAS
 
-**UpAnh** — Hệ thống cloud lưu trữ & sao lưu ảnh/video cá nhân chạy nhẹ trên **IIS (ASP.NET Core 10 + SQLite WAL)** kết hợp **Tailscale VPN** và ứng dụng **Android (Flutter)**.
+**UpAnh (`localnas`)** là hệ thống đám mây lưu trữ ảnh, video và mọi loại tệp tin cá nhân chạy trực tiếp trên máy tính Windows của bạn bằng **IIS (ASP.NET Core 10 In-Process + SQLite WAL)**, kết nối an toàn từ xa qua **Tailscale VPN** và đồng bộ tự động bằng **App Android (Flutter)**.
 
-## Cấu trúc dự án
-- `server/` — Backend Minimal API (.NET 10, In-Process IIS, chunked upload 8MB + resume, chống trùng SHA-256, thumbnail WebP, Web Gallery & Admin QR).
-- `mobile/` — App Android Flutter (Thư viện Cloud, Trình xem ảnh/video, Dọn ảnh kiểu Tinder cho ĐT/PC/Cả 2, Giải phóng dung lượng, Đồng bộ ngầm WorkManager).
-- `deploy/` — Script deploy tự động lên IIS (`deploy-iis.ps1`) và hướng dẫn cài đặt chi tiết ([deploy/README.md](deploy/README.md)).
+Thiết kế tập trung vào 3 tiêu chí: **siêu nhẹ RAM (~40–85MB lúc chạy, tự sleep ~0MB RAM khi rảnh)**, **an toàn dữ liệu kiểu Files-First (không khóa chết vào định dạng riêng)**, và **chạy ổn định lifetime 24/7 trên IIS**.
+
+---
+
+## 1. Kiến trúc tổng thể
+
+```text
++-----------------------------------+        Tailscale VPN         +----------------------------------------+
+|       Android App (Flutter)       |  (http://100.x.y.z:9800)     |   Windows PC — IIS (In-Process .NET)   |
+|-----------------------------------|  =========================>  |----------------------------------------|
+| • Thư viện Cloud + Trình xem      |  • Không qua server trung    | • 1 process w3wp.exe (~40–85MB RAM)    |
+| • Dọn ảnh Tinder 60fps (ĐT/PC/Cả2)|    gian / không giới hạn     | • Workstation GC + Idle Timeout sleep  |
+| • Tự đồng bộ nền (WorkManager)    |    dung lượng video 4K       | • Stream chunk 8MB thẳng ra ổ cứng     |
+| • Đẩy bất kỳ file nào (PDF/ZIP..) |                              | • SQLite WAL + Hàng đợi WebP thumbnail |
+| • Giải phóng dung lượng máy       |                              | • Web Gallery + Admin QR tự nhận IP    |
++-----------------------------------+                              +-------------------+--------------------+
+                                                                                       |
+                                                                                       v
+                                                                   +----------------------------------------+
+                                                                   |     Ổ cứng gắn cố định (Vault Path)    |
+                                                                   |----------------------------------------|
+                                                                   |  .upanh-vault   (chốt an toàn ổ cứng)  |
+                                                                   |  originals/YYYY/MM/...  (ảnh & video)  |
+                                                                   |  files/YYYY/MM/...      (mọi file khác)|
+                                                                   |  thumbs/YYYY/MM/...     (WebP 400px)   |
+                                                                   |  staging/               (file tạm)     |
+                                                                   |  db/upanh.db            (SQLite WAL)   |
+                                                                   +----------------------------------------+
+```
+
+---
+
+## 2. Tính năng nổi bật
+
+### Backend (ASP.NET Core 10 + SQLite WAL)
+- **Siêu nhẹ cho máy chạy 24/7**: Chạy **In-Process** trong IIS (`w3wp.exe`), bật Workstation GC (`ServerGarbageCollection = false`). Có thể bật `Idle Time-out` (vd 20 phút) để IIS tự giải phóng RAM về ~0MB khi không ai truy cập và tự thức dậy trong < 1 giây khi có request.
+- **Chốt bảo vệ ổ cứng (Storage Guard)**: Yêu cầu phải có file `.upanh-vault` ở thư mục gốc Vault. Nếu ổ cứng bị rút hoặc chưa kịp nhận khi khởi động lại, API trả `503 Storage Offline` chứ tuyệt đối không ghi nhầm làm đầy ổ `C:\`.
+- **Chống trùng 100% theo SHA-256**: App kiểm tra danh sách hash theo lô (`POST /api/sync/check`) trước khi đẩy — cài lại app hay đổi thư mục cũng không bao giờ bị upload trùng.
+- **Chunked Upload 8MB + Resume**: Video 4K vài GB hoặc file nặng được cắt từng mảnh 8MB stream thẳng ra đĩa (buffer 64KB, RAM phẳng lỳ). Mất Wi-Fi giữa chừng sẽ nối tiếp đúng byte đang dở.
+- **Hỗ trợ mọi loại file**: Ảnh, Video, PDF, ZIP, RAR, 7Z, Word, Excel, PowerPoint, APK, MP3, TXT, ISO...
+- **Thùng rác an toàn + Yêu thích + Kỷ niệm**: Xóa mềm vào Thùng rác (`deleted_at`), khôi phục hoặc dọn sạch vĩnh viễn giải phóng ổ cứng; đánh dấu Yêu thích; dải ảnh *"Ngày này năm xưa / Khoảnh khắc nổi bật"*.
+- **Tự động nhận diện IP Tailscale cho mã QR**: Backend tự quét card mạng Tailscale (`100.64.0.0/10`) và LAN qua `GET /api/admin/network-info`; nếu tạo QR từ `localhost`, server tự đổi sang IP Tailscale của máy tính.
+
+### Web Gallery & Trang Quản trị (`http://localhost:9800`)
+- Giao diện tối giản, responsive cho cả PC và trình duyệt điện thoại, hỗ trợ kéo-thả bất kỳ file nào từ Windows Explorer để upload (có SHA-256 pure-JS fallback khi mở qua `http://100.x.y.z` không phải HTTPS).
+- Lọc **Tất cả / Ảnh / Video / Tài liệu & File / Yêu thích / Thùng rác / Album**, tìm kiếm theo tên file.
+- Lightbox xem ảnh gốc, tua video (`HTTP Range 206`), xem trước PDF (`<iframe>`), nghe file audio trực tiếp, tải bản gốc, yêu thích, khôi phục hoặc xóa.
+- Tab **Quản trị & QR**: Theo dõi dung lượng ổ cứng, RAM tiến trình, tự điền IP Tailscale + chip chọn nhanh LAN/Tailscale để tạo QR 1 chạm, thu hồi token thiết bị, tạo lại thumbnail thiếu, đổi mật khẩu.
+
+### App Android (`UpAnh v2.0 VIP`)
+- **Tab Thư viện**: Duyệt ảnh/video/file đang nằm trên ổ cứng PC theo ngày, dải kỷ niệm ở đầu trang, **nhấn giữ hoặc bấm `Chọn` để tích chọn nhiều mục** (Thả tim, Lưu về máy, Chia sẻ sang Zalo/Messenger, Chuyển thùng rác, Khôi phục, Xóa vĩnh viễn), trình xem toàn màn hình zoom 2 ngón + phát video stream trực tiếp, nút nổi **`+ Tải file`** chọn file bất kỳ đẩy lên PC.
+- **Tab Dọn ảnh (Tinder-style 60fps)**:
+  - Hỗ trợ 3 chế độ: **`Trên máy`**, **`Ổ cứng PC`**, hoặc **`Cả 2 nơi`** (hiển thị trạng thái *Đã lưu trên PC* hay *Chỉ trên máy* trên từng thẻ).
+  - **Vuốt phải**: Giữ lại • **Vuốt trái**: Đưa vào hàng chờ xóa • **Vuốt lên**: Đẩy ngay lên ổ cứng PC • **Hoàn tác (↩️)** bay ngược thẻ về.
+  - Khi xác nhận xóa ở chế độ `Cả 2 nơi`, có thể chọn **chỉ xóa trên điện thoại** hoặc **xóa cả điện thoại lẫn ổ cứng PC**.
+- **Tab Đồng bộ**: Dashboard dung lượng ổ cứng PC, RAM PC, nút **Đồng bộ ảnh & video ngay**, nút **Tải lên file bất kỳ**, và công cụ **Giải phóng dung lượng điện thoại** (đối chiếu SHA-256 với server để lọc và xóa an toàn những ảnh/video đã sao lưu trên PC).
+- **Tab Album**: Lưới chọn trực quan từng album trên điện thoại (Camera, Zalo, Screenshots...).
+- **Tab Cài đặt**: Quét QR từ PC, kiểm tra kết nối, cấu hình **Tự động đồng bộ ngầm** (`WorkManager`: chỉ Wi-Fi, chỉ khi sạc, chu kỳ 15p / 30p / 1h / 6h) và nút tắt tối ưu pin cho Xiaomi/Samsung/Oppo.
+
+---
+
+## 3. Cấu trúc thư mục mã nguồn
+
+```text
+D:\upanh\
+├── server\                      # Backend ASP.NET Core 10 + Web Gallery
+│   ├── Data\                    # SQLite WAL initialization & models
+│   ├── Endpoints\               # Auth, Sync, Media, Admin & Network endpoints
+│   ├── Options\                 # UpAnhOptions (VaultPath, ChunkSize, Thumbnail...)
+│   ├── Services\                # StorageGuard, AuthService, UploadService, ThumbnailQueue, Cleanup
+│   ├── wwwroot\                 # Web Gallery & Admin UI (HTML/CSS/JS thuần)
+│   ├── appsettings.json         # Cấu hình Production (VaultPath, AutoCreateVaultMarker=false)
+│   └── web.config               # Cấu hình IIS AspNetCoreModuleV2 (InProcess, limit 64MB/chunk)
+├── mobile\                      # App Android Flutter
+│   ├── android\                 # Gradle config, AndroidManifest permissions, Launcher icons
+│   ├── assets\logo.png          # Logo ứng dụng
+│   └── lib\
+│       ├── models\              # AppConfig, MediaItemModel
+│       ├── services\            # ApiClient, ConfigStore, SyncEngine, BackgroundSyncManager
+│       ├── screens\             # Gallery, MediaViewer, SwipeReview, FreeSpace, Home, Albums, Settings, QrScan
+│       └── theme\               # Dark Obsidian theme
+├── deploy\
+│   ├── deploy-iis.ps1           # Script PowerShell tự động deploy lên IIS
+│   └── README.md                # Hướng dẫn nhanh triển khai
+└── README.md                    # Tài liệu chi tiết (file này)
+```
+
+---
+
+## 4. Yêu cầu môi trường & Build từ mã nguồn
+
+### Yêu cầu trên máy tính Windows
+- **Windows 10 / 11 / Server** đã bật **IIS** + **ASP.NET Core Hosting Bundle (.NET 10)** (`AspNetCoreModuleV2`).
+- **.NET 10 SDK** (để build/publish backend).
+- **Flutter SDK** (`>= 3.47`) + **JDK 17/21** + **Android SDK** (nếu tự build lại file `.apk`).
+
+### Build & Publish Server
+```powershell
+dotnet publish D:\upanh\server\UpAnh.Server.csproj -c Release -o D:\upanh\publish
+```
+
+### Build APK Android
+> Lưu ý trên Windows: Nếu thư mục mã nguồn nằm ở ổ `D:\` trong khi Pub Cache nằm ở `C:\`, file `mobile\android\gradle.properties` đã đặt sẵn `kotlin.incremental=false` để tránh lỗi biên dịch chéo ổ đĩa.
+
+```powershell
+cd D:\upanh\mobile
+flutter pub get
+flutter analyze
+flutter build apk --release
+Copy-Item "D:\upanh\mobile\build\app\outputs\flutter-apk\app-release.apk" "D:\upanh\deploy\UpAnh.apk" -Force
+```
+
+---
+
+## 5. Hướng dẫn triển khai lên IIS
+
+### Bước chuẩn bị ổ cứng lưu trữ
+1. Cắm ổ cứng cố định vào máy tính (ví dụ ổ `E:\`).
+2. Mở **Disk Management** (`Win + X` -> *Disk Management*) -> chuột phải phân vùng ổ -> **Change Drive Letter and Paths...** -> gán chữ cái ổ cố định để không bị đổi sau khi khởi động lại.
+
+### Cách 1: Tự động bằng script PowerShell (khuyên dùng)
+Mở **PowerShell bằng quyền Administrator** (`Run as Administrator`) và chạy:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+D:\upanh\deploy\deploy-iis.ps1 -VaultPath "E:\UpAnhVault" -Port 9800
+```
+
+Tham số hỗ trợ:
+- `-SiteName` (mặc định `UpAnh`)
+- `-PoolName` (mặc định `UpAnhPool`)
+- `-Port` (mặc định `8095`, có thể đổi thành `9800`...)
+- `-PublishPath` (mặc định `D:\upanh\publish`)
+- `-VaultPath` (mặc định `E:\UpAnhVault`)
+- `-IdleTimeoutMinutes` (mặc định `20`; đặt `0` nếu muốn AppPool luôn thức)
+
+### Cách 2: Tạo thủ công trên IIS Manager
+1. Trong **IIS Manager** -> **Add Website**:
+   - Site name: `UPANH`, Physical path: `D:\upanh\publish`, Port: `9800` (IP: `All Unassigned`).
+2. Vào **Application Pools** -> nháy đúp `UPANH` -> đổi **.NET CLR version** thành **`No Managed Code`**.
+3. Sửa `D:\upanh\publish\appsettings.json`, đặt `"VaultPath": "E:\\UpAnhVault"` và `"AutoCreateVaultMarker": false`.
+4. Mở **PowerShell (Run as Administrator)** tạo file chốt `.upanh-vault`, cấp quyền NTFS và mở Firewall:
+   ```powershell
+   New-Item -ItemType Directory -Path "E:\UpAnhVault" -Force | Out-Null
+   New-Item -ItemType File -Path "E:\UpAnhVault\.upanh-vault" -Force | Out-Null
+   icacls "E:\UpAnhVault" /grant "IIS AppPool\UPANH:(OI)(CI)M" /T
+   icacls "D:\upanh\publish" /grant "IIS AppPool\UPANH:(OI)(CI)RX" /T
+   New-NetFirewallRule -DisplayName "UpAnh IIS 9800" -Direction Inbound -Protocol TCP -LocalPort 9800 -Action Allow -Profile Any
+   ```
+5. Kiểm tra nhanh: mở `http://localhost:9800/api/health` thấy `"ok": true, "storageOnline": true` là thành công.
+
+---
+
+## 6. Hướng dẫn kết nối Tailscale & Ghép nối 1 chạm
+
+1. **Trên Windows PC**:
+   - Cài [Tailscale for Windows](https://tailscale.com/download/windows), đăng nhập tài khoản Google/Microsoft của bạn.
+   - Bấm chuột phải biểu tượng Tailscale ở khay hệ thống -> **Preferences** -> bật **Run unattended** để tự kết nối khi mở máy.
+2. **Trên điện thoại Android**:
+   - Cài ứng dụng **Tailscale** từ Google Play, đăng nhập **cùng tài khoản** với PC và gạt bật VPN.
+   - Cài đặt file `D:\upanh\deploy\UpAnh.apk` (hoặc chạy `adb install -r "D:\upanh\deploy\UpAnh.apk"`).
+3. **Quét mã QR ghép nối**:
+   - Trên PC mở `http://localhost:9800` (mật khẩu mặc định `upanh123` — nên đổi ngay sau khi vào).
+   - Sang tab **Quản trị & QR**: Web sẽ **tự động nhận diện IP Tailscale của PC** (dạng `http://100.x.y.z:9800`) và điền sẵn vào ô Địa chỉ Server (kèm các nút chọn nhanh Tailscale / LAN).
+   - Bấm **Tạo mã QR ghép nối**.
+   - Trên app Android -> tab **Cài đặt** -> **Quét mã QR từ PC** -> **Kiểm tra** -> thấy dung lượng ổ cứng PC là hoàn tất!
+4. **Giữ đồng bộ nền ổn định (Xiaomi / Samsung / Oppo)**:
+   - Trong tab **Cài đặt** của app UpAnh, bật **Tự động đồng bộ ngầm** và bấm **Tắt tối ưu pin (khuyên dùng)** (với máy Xiaomi/Oppo nên bật thêm *Tự khởi chạy / Autostart* trong Cài đặt ứng dụng của hệ thống).
+
+---
+
+## 7. Danh sách API chính
+
+| Nhóm | Method & Endpoint | Mô tả |
+| :--- | :--- | :--- |
+| **Health/Auth** | `GET /api/health` | Kiểm tra server & trạng thái ổ cứng (`storageOnline`) |
+| | `POST /api/auth/login` | Đăng nhập Web Admin (set cookie `upanh_session`) |
+| **Upload & Sync** | `POST /api/sync/check` | Kiểm tra batch SHA-256 trả về `existing` / `missing` |
+| | `POST /api/uploads/init` | Khởi tạo hoặc resume upload session theo `(sha256, fileSize)` |
+| | `PATCH /api/uploads/{uploadId}` | Upload chunk nhị phân với header `Upload-Offset` |
+| | `POST /api/uploads/{uploadId}/complete` | Verify SHA-256 toàn file, phân loại `originals/` hoặc `files/`, lưu DB |
+| **Media & Files** | `GET /api/media` | Phân trang cursor (`type=image\|video\|file`, `favorite=1`, `trash=1`, `album`, `search`) |
+| | `GET /api/media/memories` | Ảnh kỷ niệm ngày này năm xưa / nổi bật |
+| | `GET /api/media/{id}/thumb` | Lấy thumbnail WebP/JPEG (immutable cache) |
+| | `GET /api/media/{id}/file` | Stream ảnh/video/file gốc (hỗ trợ `HTTP Range 206`, `?download=1`) |
+| | `POST /api/media/{id}/favorite` | Bật/tắt yêu thích |
+| | `DELETE /api/media/{id}` | Xóa vào Thùng rác (`?permanent=1` để xóa vĩnh viễn) |
+| | `POST /api/media/batch-delete` | Xóa hàng loạt (`permanent: true\|false`) |
+| | `POST /api/media/batch-restore` | Khôi phục hàng loạt từ Thùng rác |
+| | `POST /api/media/trash/empty` | Dọn sạch Thùng rác giải phóng ổ cứng |
+| | `GET /api/stats` | Dung lượng ổ đĩa, số ảnh/video/file/thùng rác, RAM tiến trình |
+| **Admin** | `GET /api/admin/network-info` | Tự nhận diện IP Tailscale & LAN của PC |
+| | `POST /api/admin/pairing-qr` | Sinh Device Token + QR code (tự đổi `localhost` -> Tailscale IP) |
+| | `GET/DELETE /api/admin/tokens` | Quản lý & thu hồi quyền thiết bị |
+| | `POST /api/admin/rebuild-thumbs` | Đưa ảnh thiếu thumbnail vào hàng đợi tạo lại |
+
+---
+
+## 8. Xử lý sự cố thường gặp (Troubleshooting)
+
+- **Báo lỗi `503 Storage offline: vault marker missing`**:
+  - Kiểm tra ổ cứng đã cắm và đúng ký tự ổ trong `appsettings.json` (`VaultPath`) chưa, và trong thư mục gốc Vault có file `.upanh-vault` chưa.
+- **Điện thoại quét QR báo `Connection refused` hoặc `Socket timeout`**:
+  - Kiểm tra chắc chắn cả PC và điện thoại đều đang bật **Tailscale** cùng 1 tài khoản.
+  - Kiểm tra rule **Windows Firewall** đã cho phép TCP port (ví dụ `9800`) ở mọi Profile (`-Profile Any`) chưa, vì Windows thường xếp card mạng Tailscale vào nhóm Public.
+  - Đảm bảo URL trên app là IP Tailscale `http://100.x.y.z:9800` chứ không phải `localhost`.
+- **Cập nhật code lên `D:\upanh\publish` bị báo lỗi file đang bị `w3wp.exe` khóa**:
+  - Tạo tạm file `D:\upanh\publish\app_offline.htm`, đợi 2 giây để IIS nhả DLL, chạy `dotnet publish ... -o D:\upanh\publish`, rồi xóa file `app_offline.htm` đi.
+- **`New-NetFirewallRule` báo `Access is denied`**:
+  - Phải mở PowerShell bằng quyền **Run as Administrator**.

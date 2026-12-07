@@ -1,3 +1,5 @@
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text.Json;
 using QRCoder;
 using UpAnh.Server.Services;
@@ -8,10 +10,38 @@ public sealed record CreateTokenRequest(string Name);
 public sealed record PairingQrRequest(string ServerUrl, string? DeviceName);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 
+internal sealed record NetworkInfoResult(
+    string RecommendedUrl,
+    string? TailscaleIp,
+    string? TailscaleUrl,
+    List<string> LanIps,
+    List<string> LanUrls,
+    int Port
+);
+
 public static class AdminEndpoints
 {
     public static void MapAdminEndpoints(this WebApplication app)
     {
+        app.MapGet("/api/admin/network-info", (HttpContext ctx, StorageGuard storage, AuthService auth) =>
+        {
+            if (!storage.EnsureOnline())
+                return Results.Json(new { error = "Storage offline: vault marker missing" }, statusCode: 503);
+            if (!auth.IsAdmin(ctx))
+                return Results.Unauthorized();
+
+            var info = DetectNetworkInfo(ctx);
+            return Results.Ok(new
+            {
+                recommendedUrl = info.RecommendedUrl,
+                tailscaleIp = info.TailscaleIp,
+                tailscaleUrl = info.TailscaleUrl,
+                lanIps = info.LanIps,
+                lanUrls = info.LanUrls,
+                port = info.Port
+            });
+        });
+
         app.MapGet("/api/admin/tokens", (HttpContext ctx, StorageGuard storage, AuthService auth) =>
         {
             if (!storage.EnsureOnline())
@@ -58,6 +88,16 @@ public static class AdminEndpoints
                 return Results.Unauthorized();
 
             var cleanUrl = (req.ServerUrl ?? string.Empty).Trim().TrimEnd('/');
+            var autoDetectedTailscale = false;
+
+            if (IsLocalhostOrEmpty(cleanUrl))
+            {
+                var net = DetectNetworkInfo(ctx);
+                cleanUrl = net.RecommendedUrl;
+                autoDetectedTailscale = !string.IsNullOrEmpty(net.TailscaleUrl) &&
+                    string.Equals(cleanUrl, net.TailscaleUrl, StringComparison.OrdinalIgnoreCase);
+            }
+
             if (string.IsNullOrWhiteSpace(cleanUrl) ||
                 (!cleanUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
                  !cleanUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
@@ -82,6 +122,7 @@ public static class AdminEndpoints
             {
                 qrDataUri = dataUri,
                 serverUrl = cleanUrl,
+                autoDetectedTailscale,
                 token = rawToken,
                 tokenId = info.Id,
                 deviceName = info.Name
@@ -119,5 +160,83 @@ public static class AdminEndpoints
             var queued = thumbQueue.EnqueueMissingThumbs();
             return Results.Ok(new { queued });
         });
+    }
+
+    private static bool IsLocalhostOrEmpty(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return true;
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+
+        var host = uri.Host.ToLowerInvariant();
+        return host is "localhost" or "127.0.0.1" or "::1" or "0.0.0.0";
+    }
+
+    private static NetworkInfoResult DetectNetworkInfo(HttpContext ctx)
+    {
+        var scheme = string.IsNullOrEmpty(ctx.Request.Scheme) ? "http" : ctx.Request.Scheme;
+        var port = ctx.Request.Host.Port ?? (ctx.Connection.LocalPort > 0 ? ctx.Connection.LocalPort : (scheme == "https" ? 443 : 80));
+        var portSuffix = (scheme == "http" && port == 80) || (scheme == "https" && port == 443) ? string.Empty : $":{port}";
+
+        string? tailscaleIp = null;
+        var lanIps = new List<string>();
+
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                var nicIsTailscale = nic.Name.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
+                                     nic.Description.Contains("Tailscale", StringComparison.OrdinalIgnoreCase);
+
+                foreach (var uni in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (uni.Address.AddressFamily != AddressFamily.InterNetwork)
+                        continue;
+
+                    var bytes = uni.Address.GetAddressBytes();
+                    if (bytes.Length != 4)
+                        continue;
+
+                    var ipStr = uni.Address.ToString();
+                    var isCgnat = bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127;
+
+                    if (nicIsTailscale || isCgnat)
+                    {
+                        tailscaleIp ??= ipStr;
+                    }
+                    else if (IsPrivateLan(bytes))
+                    {
+                        if (!lanIps.Contains(ipStr))
+                            lanIps.Add(ipStr);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fallback gracefully to request host
+        }
+
+        var tailscaleUrl = tailscaleIp is not null ? $"{scheme}://{tailscaleIp}{portSuffix}" : null;
+        var lanUrls = lanIps.Select(ip => $"{scheme}://{ip}{portSuffix}").ToList();
+        var recommended = tailscaleUrl ?? lanUrls.FirstOrDefault() ?? $"{scheme}://{ctx.Request.Host}";
+
+        return new NetworkInfoResult(recommended, tailscaleIp, tailscaleUrl, lanIps, lanUrls, port);
+    }
+
+    private static bool IsPrivateLan(byte[] b)
+    {
+        if (b[0] == 192 && b[1] == 168) return true;
+        if (b[0] == 10) return true;
+        if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+        return false;
     }
 }

@@ -384,6 +384,22 @@ input:focus, select:focus { outline: 2px solid var(--primary); border-color: tra
 
 .stack-form { display: flex; flex-direction: column; gap: 10px; }
 .stack-form label { font-size: 13px; color: var(--muted); margin-bottom: -4px; }
+.net-hints { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -2px; }
+.net-chip {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.net-chip.tailscale {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+}
+.net-chip:hover { filter: brightness(1.15); }
 
 .qr-result {
   margin-top: 16px;

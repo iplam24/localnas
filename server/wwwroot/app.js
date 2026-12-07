@@ -72,7 +72,7 @@
       }
       showApp();
       $("qr-server-url").value = window.location.origin;
-      await Promise.all([loadAlbums(), loadGallery(true), loadStats()]);
+      await Promise.all([loadAlbums(), loadGallery(true), loadStats(), loadNetworkInfo()]);
     } catch {
       showLogin(false);
     }
@@ -98,7 +98,7 @@
       $("login-password").value = "";
       showApp();
       $("qr-server-url").value = window.location.origin;
-      await Promise.all([loadAlbums(), loadGallery(true), loadStats()]);
+      await Promise.all([loadAlbums(), loadGallery(true), loadStats(), loadNetworkInfo()]);
     });
 
     $("logout-btn").addEventListener("click", async () => {
@@ -116,6 +116,7 @@
         if (tab === "admin") {
           loadStats();
           loadTokens();
+          loadNetworkInfo();
         }
       });
     });
@@ -200,6 +201,7 @@
     $("refresh-stats-btn").addEventListener("click", () => {
       loadStats();
       loadTokens();
+      loadNetworkInfo();
     });
 
     $("rebuild-thumbs-btn").addEventListener("click", async () => {
@@ -526,6 +528,42 @@
     if (res.ok) {
       closeLightbox();
       await Promise.all([loadGallery(true), loadStats(), loadAlbums()]);
+    }
+  }
+
+  async function loadNetworkInfo() {
+    try {
+      const res = await apiFetch("/api/admin/network-info");
+      if (!res.ok) return;
+      const info = await res.json();
+      const input = $("qr-server-url");
+      const current = (input.value || "").trim();
+      const isLocal = !current || current.includes("localhost") || current.includes("127.0.0.1");
+      if (isLocal && info.recommendedUrl) {
+        input.value = info.recommendedUrl;
+      }
+
+      const hints = $("qr-net-hints");
+      if (!hints) return;
+      hints.innerHTML = "";
+      if (info.tailscaleUrl) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "net-chip tailscale";
+        btn.textContent = `✓ Tailscale: ${info.tailscaleUrl}`;
+        btn.addEventListener("click", () => { input.value = info.tailscaleUrl; });
+        hints.appendChild(btn);
+      }
+      for (const lanUrl of info.lanUrls || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "net-chip";
+        btn.textContent = `LAN: ${lanUrl}`;
+        btn.addEventListener("click", () => { input.value = lanUrl; });
+        hints.appendChild(btn);
+      }
+    } catch {
+      // ignore
     }
   }
 

@@ -139,8 +139,9 @@
           <h2>Ghép nối điện thoại (QR Code)</h2>
           <p class="muted">Nhập địa chỉ Tailscale của máy tính này (ví dụ: <code>http://100.x.y.z:8095</code>) để app Android tự đồng bộ qua mạng riêng.</p>
           <form id="qr-form" class="stack-form">
-            <label for="qr-server-url">Địa chỉ Server (Tailscale / LAN URL)</label>
-            <input id="qr-server-url" type="url" required placeholder="http://100.x.y.z:8095" />
+            <label for="qr-server-url">Địa chỉ Server (tự nhận diện Tailscale / LAN)</label>
+            <input id="qr-server-url" type="url" required placeholder="http://100.x.y.z:9800" />
+            <div id="qr-net-hints" class="net-hints"></div>
             <label for="qr-device-name">Tên thiết bị</label>
             <input id="qr-device-name" type="text" placeholder="Ví dụ: Điện thoại chính" value="Android" />
             <button type="submit" class="btn btn-primary">Tạo mã QR ghép nối</button>
