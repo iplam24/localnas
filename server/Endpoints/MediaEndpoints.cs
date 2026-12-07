@@ -526,6 +526,19 @@ public static class MediaEndpoints
                     del.CommandText = $"DELETE FROM media_items WHERE id IN ({string.Join(",", paramNames)});";
                     del.ExecuteNonQuery();
                 }
+
+                using (var delShares = conn.CreateCommand())
+                {
+                    var paramNames = new List<string>(slice.Count);
+                    for (int j = 0; j < slice.Count; j++)
+                    {
+                        var p = $"$id{j}";
+                        paramNames.Add(p);
+                        delShares.Parameters.AddWithValue(p, slice[j]);
+                    }
+                    delShares.CommandText = $"DELETE FROM shares WHERE target_type = 'media' AND target_id IN ({string.Join(",", paramNames)});";
+                    delShares.ExecuteNonQuery();
+                }
             }
         }
 

@@ -21,6 +21,7 @@ builder.Services.Configure<IISServerOptions>(options =>
 builder.Services.AddSingleton<StorageGuard>();
 builder.Services.AddSingleton<UpAnhDb>();
 builder.Services.AddSingleton<AuthService>();
+builder.Services.AddSingleton<ShareService>();
 builder.Services.AddSingleton<ThumbnailQueue>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ThumbnailQueue>());
 builder.Services.AddSingleton<UploadService>();
@@ -41,6 +42,8 @@ app.UseStaticFiles();
 app.MapAuthEndpoints();
 app.MapSyncEndpoints();
 app.MapMediaEndpoints();
+app.MapFolderEndpoints();
+app.MapShareEndpoints();
 app.MapAdminEndpoints();
 
 app.Run();

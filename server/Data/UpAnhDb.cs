@@ -24,7 +24,7 @@ public sealed class UpAnhDb
         var conn = new SqliteConnection($"Data Source={_storage.DbPath};Mode=ReadWriteCreate;Cache=Shared");
         conn.Open();
         using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY;";
+        pragma.CommandText = "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys = ON;";
         pragma.ExecuteNonQuery();
         return conn;
     }
@@ -143,6 +143,7 @@ public sealed class UpAnhDb
                 PRAGMA synchronous=NORMAL;
                 PRAGMA busy_timeout=5000;
                 PRAGMA temp_store=MEMORY;
+                PRAGMA foreign_keys = ON;
 
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
@@ -196,6 +197,48 @@ public sealed class UpAnhDb
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_upload_sha_size ON upload_sessions(sha256, file_size);
+
+                CREATE TABLE IF NOT EXISTS folders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+                    color TEXT NOT NULL DEFAULT '#3b82f6',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id, name);
+
+                CREATE TABLE IF NOT EXISTS folder_items (
+                    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                    media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (folder_id, media_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_folder_items_media ON folder_items(media_id);
+
+                CREATE TABLE IF NOT EXISTS shares (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    token TEXT NOT NULL UNIQUE,
+                    target_type TEXT NOT NULL,
+                    target_id INTEGER,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    password_hash TEXT,
+                    allow_download INTEGER NOT NULL DEFAULT 1,
+                    expires_at TEXT,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    view_count INTEGER NOT NULL DEFAULT 0,
+                    download_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_shares_token ON shares(token);
+                CREATE INDEX IF NOT EXISTS idx_shares_target ON shares(target_type, target_id);
+
+                CREATE TABLE IF NOT EXISTS share_items (
+                    share_id INTEGER NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+                    media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                    PRIMARY KEY (share_id, media_id)
+                );
                 """;
             cmd.ExecuteNonQuery();
 

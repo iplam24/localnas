@@ -54,3 +54,39 @@ public sealed record MediaStatsSummary(
     long TotalBytes,
     string? LastUploadedAt
 );
+
+public sealed record FolderInfo(
+    long Id,
+    string Name,
+    long? ParentId,
+    string Color,
+    string CreatedAt,
+    string UpdatedAt,
+    long ItemCount,
+    long SubfolderCount,
+    List<long> PreviewMediaIds,
+    string? ActiveShareToken
+);
+
+public sealed record BreadcrumbItem(
+    long? Id,
+    string Name
+);
+
+public sealed record ShareRecord(
+    long Id,
+    string Token,
+    string TargetType,
+    long? TargetId,
+    string Title,
+    string? Description,
+    bool HasPassword,
+    bool AllowDownload,
+    string? ExpiresAt,
+    bool IsActive,
+    long ViewCount,
+    long DownloadCount,
+    string CreatedAt,
+    long ItemCount,
+    string TargetName
+);

@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chia sẻ từ UpAnh Cloud</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="stylesheet" href="/share.css" />
+</head>
+<body>
+  <div class="aurora-bg" aria-hidden="true"></div>
+
+  <!-- Loading / Error Screen -->
+  <div id="share-error-screen" class="center-screen hidden">
+    <div class="state-card">
+      <div class="state-icon err">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+      </div>
+      <h2>Liên kết không khả dụng</h2>
+      <p id="share-error-msg" class="muted">Liên kết chia sẻ này không tồn tại, đã bị tắt hoặc đã hết hạn.</p>
+    </div>
+  </div>
+
+  <!-- Password Gate Screen -->
+  <div id="share-lock-screen" class="center-screen hidden">
+    <div class="state-card">
+      <div class="brand-row">
+        <img src="/favicon.png" class="brand-logo" alt="UpAnh" />
+        <div>
+          <strong id="lock-title">Nội dung được bảo vệ</strong>
+          <div class="muted" style="font-size:12.5px">Nhập mật khẩu để xem chia sẻ</div>
+        </div>
+      </div>
+      <p id="lock-desc" class="muted hidden" style="margin:0 0 14px"></p>
+      <form id="unlock-form" class="unlock-form">
+        <input id="unlock-password" type="password" placeholder="Nhập mật khẩu mở khóa..." required autofocus />
+        <p id="unlock-error" class="error-text hidden"></p>
+        <button id="unlock-btn" type="submit" class="btn btn-primary btn-full">Mở khóa xem ngay</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Unlocked Public Content -->
+  <div id="share-main" class="share-shell hidden">
+    <header class="share-header">
+      <div class="header-left">
+        <img src="/favicon.png" class="brand-logo sm" alt="UpAnh" />
+        <div>
+          <h1 id="share-title" class="share-title">Chia sẻ UpAnh</h1>
+          <div id="share-meta" class="share-meta muted"></div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="theme-btn" class="icon-btn" type="button" title="Đổi giao diện Sáng / Tối">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/></svg>
+        </button>
+        <a id="download-all-btn" class="btn btn-primary hidden" href="#">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span id="download-all-label">Tải tất cả (.zip)</span>
+        </a>
+      </div>
+    </header>
+
+    <main class="share-content">
+      <p id="share-desc" class="share-desc hidden"></p>
+
+      <!-- Single Item Showcase -->
+      <section id="single-showcase" class="single-showcase hidden">
+        <div id="single-stage" class="single-stage"></div>
+        <div class="single-footer">
+          <div>
+            <strong id="single-filename"></strong>
+            <div id="single-fileinfo" class="muted" style="font-size:12.5px"></div>
+          </div>
+          <a id="single-download-btn" class="btn btn-primary hidden" href="#" download>Tải bản gốc</a>
+        </div>
+      </section>
+
+      <!-- Folder / Collection View -->
+      <section id="collection-view" class="hidden">
+        <nav id="share-breadcrumbs" class="breadcrumbs hidden"></nav>
+
+        <div id="share-folders-wrap" class="section-wrap hidden">
+          <div class="section-heading">Thư mục</div>
+          <div id="share-folders-grid" class="folders-grid"></div>
+        </div>
+
+        <div id="share-items-wrap" class="section-wrap hidden">
+          <div class="section-heading">Tệp &amp; Ảnh</div>
+          <div id="share-items-grid" class="media-grid"></div>
+        </div>
+
+        <div id="share-empty" class="empty-box hidden">
+          <p class="muted">Thư mục này chưa có tệp nào.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Lightbox -->
+  <div id="lightbox" class="lightbox hidden">
+    <div class="lb-topbar">
+      <div class="lb-meta">
+        <strong id="lb-filename"></strong>
+        <span id="lb-info" class="muted"></span>
+      </div>
+      <div class="lb-actions">
+        <a id="lb-download" class="btn btn-primary btn-sm hidden" href="#" download>Tải bản gốc</a>
+        <button id="lb-close" class="icon-btn lb-close" type="button">✕</button>
+      </div>
+    </div>
+    <button id="lb-prev" class="lb-nav lb-prev" type="button">‹</button>
+    <button id="lb-next" class="lb-nav lb-next" type="button">›</button>
+    <div id="lb-stage" class="lb-stage"></div>
+  </div>
+
+  <script src="/share.js"></script>
+</body>
+</html>

@@ -45,11 +45,15 @@ Thiết kế tập trung vào 3 tiêu chí: **siêu nhẹ RAM (~40–85MB lúc c
 - **Thùng rác an toàn + Yêu thích + Kỷ niệm**: Xóa mềm vào Thùng rác (`deleted_at`), khôi phục hoặc dọn sạch vĩnh viễn giải phóng ổ cứng; đánh dấu Yêu thích; dải ảnh *"Ngày này năm xưa / Khoảnh khắc nổi bật"*.
 - **Tự động nhận diện IP Tailscale cho mã QR**: Backend tự quét card mạng Tailscale (`100.64.0.0/10`) và LAN qua `GET /api/admin/network-info`; nếu tạo QR từ `localhost`, server tự đổi sang IP Tailscale của máy tính.
 
-### Web Gallery & Trang Quản trị (`http://localhost:9800`)
-- Giao diện tối giản, responsive cho cả PC và trình duyệt điện thoại, hỗ trợ kéo-thả bất kỳ file nào từ Windows Explorer để upload (có SHA-256 pure-JS fallback khi mở qua `http://100.x.y.z` không phải HTTPS).
-- Lọc **Tất cả / Ảnh / Video / Tài liệu & File / Yêu thích / Thùng rác / Album**, tìm kiếm theo tên file.
-- Lightbox xem ảnh gốc, tua video (`HTTP Range 206`), xem trước PDF (`<iframe>`), nghe file audio trực tiếp, tải bản gốc, yêu thích, khôi phục hoặc xóa.
-- Tab **Quản trị & QR**: Theo dõi dung lượng ổ cứng, RAM tiến trình, tự điền IP Tailscale + chip chọn nhanh LAN/Tailscale để tạo QR 1 chạm, thu hồi token thiết bị, tạo lại thumbnail thiếu, đổi mật khẩu.
+### Web Gallery, Drive Thư mục & Chia sẻ công khai (`http://localhost:9800`)
+- Giao diện hiện đại chuẩn Personal Cloud & Drive (có **Dark / Light mode**, thanh Sidebar điều hướng, chỉnh kích thước lưới `S / M / L`, kéo-thả upload toàn trang với SHA-256 pure-JS fallback qua `http://100.x.y.z`).
+- **Tích chọn nhiều mục + Thanh thao tác nổi**: chọn hàng loạt hoặc chọn cả ngày để **Chia sẻ link**, **Thêm vào thư mục Drive**, **Yêu thích**, **Tải về ZIP**, hoặc **Xóa / Khôi phục**.
+- **Thư mục Drive (`Thư mục (Drive)`)**: tạo thư mục lồng nhiều cấp với màu nhãn tùy chọn, xem ảnh bìa ghép 2x2 tự động, upload/kéo-thả thẳng vào thư mục đang mở, tải toàn bộ thư mục thành `.zip`.
+- **Chia sẻ công khai gửi người khác (`/s/{token}`)**:
+  - Hỗ trợ chia sẻ **1 ảnh/file**, **nhiều mục đã chọn (bộ sưu tập)** hoặc **cả thư mục Drive** (người nhận duyệt được các thư mục con).
+  - Tùy chọn **đặt mật khẩu**, **thời hạn tự hủy** (`24 giờ` / `7 ngày` / `30 ngày` / vĩnh viễn), **bật/tắt quyền tải xuống**, **tải toàn bộ `.zip`**, chip chọn nhanh link Tailscale / LAN và **mã QR mở nhanh**.
+  - Trang **Đã chia sẻ** thống kê lượt xem, lượt tải, bật/tắt nhanh hoặc thu hồi link bất kỳ lúc nào.
+- Tab **Quản trị & Ổ cứng**: Multi-Drive Pool (tự tràn khi đầy ổ), theo dõi dung lượng & RAM, QR ghép nối Tailscale, token thiết bị, tạo lại thumbnail, đổi mật khẩu.
 
 ### App Android (`UpAnh v2.0 VIP`)
 - **Tab Thư viện**: Duyệt ảnh/video/file đang nằm trên ổ cứng PC theo ngày, dải kỷ niệm ở đầu trang, **nhấn giữ hoặc bấm `Chọn` để tích chọn nhiều mục** (Thả tim, Lưu về máy, Chia sẻ sang Zalo/Messenger, Chuyển thùng rác, Khôi phục, Xóa vĩnh viễn), trình xem toàn màn hình zoom 2 ngón + phát video stream trực tiếp, nút nổi **`+ Tải file`** chọn file bất kỳ đẩy lên PC.
@@ -188,7 +192,15 @@ Tham số hỗ trợ:
 | | `POST /api/media/batch-delete` | Xóa hàng loạt (`permanent: true\|false`) |
 | | `POST /api/media/batch-restore` | Khôi phục hàng loạt từ Thùng rác |
 | | `POST /api/media/trash/empty` | Dọn sạch Thùng rác giải phóng ổ cứng |
+| | `POST /api/media/download-zip` | Nén và tải về `.zip` danh sách file hoặc cả thư mục |
 | | `GET /api/stats` | Dung lượng ổ đĩa, số ảnh/video/file/thùng rác, RAM tiến trình |
+| **Thư mục Drive** | `GET /api/folders` | Danh sách thư mục con, breadcrumbs & file bên trong (`?parentId=&flat=1`) |
+| | `POST / PATCH / DELETE /api/folders` | Tạo, đổi tên/màu, di chuyển hoặc xóa thư mục (giữ nguyên file gốc) |
+| | `POST /api/folders/{id}/items` | Thêm / gỡ (`.../items/remove`) file vào thư mục Drive |
+| **Chia sẻ (/s)** | `GET / POST / PATCH / DELETE /api/shares` | Tạo, sửa, bật/tắt hoặc xóa liên kết chia sẻ công khai |
+| | `GET /api/shares/{id}/qr` | Tạo mã QR dẫn thẳng tới link chia sẻ `/s/{token}` |
+| | `GET /s/{token}` | Trang xem chia sẻ công khai (không cần đăng nhập tài khoản) |
+| | `GET /api/public/shares/{token}` | API lấy thông tin share, mở khóa mật khẩu (`/unlock`), xem ảnh & tải `/zip` |
 | **Admin** | `GET /api/admin/drives` | Liệt kê ổ đĩa sẵn sàng trên PC & trạng thái Multi-Drive Pool |
 | | `POST /api/admin/vault-pool` | Cấu hình danh sách nhiều ổ đĩa theo thứ tự ưu tiên & ngưỡng tràn |
 | | `POST /api/admin/vault` | Chọn nhanh 1 ổ cứng / thư mục lưu trữ trực tiếp từ Web |

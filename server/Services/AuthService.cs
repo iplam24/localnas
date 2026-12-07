@@ -24,6 +24,55 @@ public sealed class AuthService
         _options = options.Value;
     }
 
+    public static string HashSecret(string raw) => HashPassword(raw);
+
+    public static bool VerifySecret(string raw, string stored) => VerifyPasswordHash(raw, stored);
+
+    public string SignShareToken(string payload)
+    {
+        var secretBytes = GetCookieSigningSecretBytes();
+        return ComputeHmac(secretBytes, payload);
+    }
+
+    public bool VerifyShareToken(string payload, string sig)
+    {
+        if (string.IsNullOrEmpty(payload) || string.IsNullOrEmpty(sig))
+            return false;
+
+        if (_storage.IsOnline())
+        {
+            using var conn = _db.OpenConnection();
+            var secretHex = GetSetting(conn, CookieSigningSecretKey);
+            if (!string.IsNullOrEmpty(secretHex))
+            {
+                var expectedDbSig = ComputeHmac(Convert.FromHexString(secretHex), payload);
+                if (CryptographicOperations.FixedTimeEquals(
+                    Encoding.UTF8.GetBytes(sig),
+                    Encoding.UTF8.GetBytes(expectedDbSig)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        var expectedOfflineSig = ComputeHmac(_offlineFallbackSecret, payload);
+        return CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(sig),
+            Encoding.UTF8.GetBytes(expectedOfflineSig));
+    }
+
+    private byte[] GetCookieSigningSecretBytes()
+    {
+        if (_storage.IsOnline())
+        {
+            using var conn = _db.OpenConnection();
+            var secretHex = GetOrInitSetting(conn, CookieSigningSecretKey, GenerateRandomHexSecret);
+            return Convert.FromHexString(secretHex);
+        }
+
+        return _offlineFallbackSecret;
+    }
+
     public bool VerifyAdminPassword(string password)
     {
         if (!_storage.IsOnline())
