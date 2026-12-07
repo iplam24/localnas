@@ -46,6 +46,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _changed = false;
   bool _isCurrentZoomed = false;
   double _dismissProgress = 0.0;
+  Timer? _precacheTimer;
 
   @override
   void initState() {
@@ -63,25 +64,48 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   }
 
   void _precacheAround(int index) {
+    _precacheTimer?.cancel();
     if (!mounted) return;
-    for (final i in [index - 1, index + 1]) {
-      if (i >= 0 && i < _items.length) {
-        final item = _items[i];
-        if (item.isImage) {
+    _precacheTimer = Timer(const Duration(milliseconds: 220), () {
+      if (!mounted || _currentIndex != index) return;
+
+      if (index + 1 < _items.length) {
+        final next = _items[index + 1];
+        if (next.isImage) {
           precacheImage(
-            CachedNetworkImageProvider(
-              _api.fileUrl(item.id),
-              headers: _api.authHeaders,
+            ResizeImage(
+              CachedNetworkImageProvider(
+                _api.fileUrl(next.id),
+                headers: _api.authHeaders,
+              ),
+              width: 1600,
             ),
             context,
           );
         }
       }
-    }
+
+      if (index - 1 >= 0) {
+        final prev = _items[index - 1];
+        if (prev.thumbPath != null) {
+          precacheImage(
+            ResizeImage(
+              CachedNetworkImageProvider(
+                _api.thumbUrl(prev.id),
+                headers: _api.authHeaders,
+              ),
+              width: 320,
+            ),
+            context,
+          );
+        }
+      }
+    });
   }
 
   @override
   void dispose() {
+    _precacheTimer?.cancel();
     _pageCtrl.dispose();
     _api.close();
     super.dispose();
@@ -464,11 +488,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                       imageUrl: _api.fileUrl(item.id),
                       httpHeaders: _api.authHeaders,
                       fit: BoxFit.contain,
+                      memCacheWidth: 1600,
+                      fadeInDuration: const Duration(milliseconds: 100),
                       placeholder: (_, _) => item.thumbPath != null
                           ? CachedNetworkImage(
                               imageUrl: _api.thumbUrl(item.id),
                               httpHeaders: _api.authHeaders,
                               fit: BoxFit.contain,
+                              memCacheWidth: 320,
                             )
                           : const CircularProgressIndicator(),
                       errorWidget: (_, _, _) => const Icon(
@@ -733,6 +760,10 @@ class _CloudVideoPlayerState extends State<_CloudVideoPlayer> {
   int _stallCount = 0;
   bool _autoCacheTriggered = false;
   Duration _lastPosition = Duration.zero;
+  DateTime _lastUiTick = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _lastPlaying = false;
+  bool _lastBuffering = false;
+  bool _lastHasError = false;
 
   @override
   void initState() {
@@ -873,7 +904,19 @@ class _CloudVideoPlayerState extends State<_CloudVideoPlayer> {
       }
     }
 
-    setState(() {});
+    final now = DateTime.now();
+    final stateChanged = val.isPlaying != _lastPlaying ||
+        val.isBuffering != _lastBuffering ||
+        val.hasError != _lastHasError ||
+        ended;
+    if (stateChanged ||
+        now.difference(_lastUiTick) >= const Duration(milliseconds: 250)) {
+      _lastUiTick = now;
+      _lastPlaying = val.isPlaying;
+      _lastBuffering = val.isBuffering;
+      _lastHasError = val.hasError;
+      setState(() {});
+    }
   }
 
   Future<void> _cacheAndSwitchToLocal({Duration? resumeAt}) async {

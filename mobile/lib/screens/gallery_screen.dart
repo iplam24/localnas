@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -24,11 +25,13 @@ enum _GalleryFilter { all, image, video, file, favorite, trash }
 
 class GalleryScreen extends StatefulWidget {
   final AppConfig config;
+  final bool isActive;
   final VoidCallback onGoToSettings;
 
   const GalleryScreen({
     super.key,
     required this.config,
+    this.isActive = true,
     required this.onGoToSettings,
   });
 
@@ -64,6 +67,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   StreamSubscription<MediaItemModel>? _uploadSub;
   StreamSubscription<Set<int>>? _deleteSub;
+  final List<MediaItemModel> _pendingRealtimeUploads = [];
+  Timer? _realtimeFlushTimer;
+  List<MapEntry<String, List<int>>> _cachedDayGroups = const [];
 
   @override
   void initState() {
@@ -82,11 +88,16 @@ class _GalleryScreenState extends State<GalleryScreen> {
         oldWidget.config.deviceToken != widget.config.deviceToken) {
       _initApi();
       _loadInitial();
+    } else if (widget.isActive &&
+        !oldWidget.isActive &&
+        _pendingRealtimeUploads.isNotEmpty) {
+      _flushPendingRealtimeUploads();
     }
   }
 
   @override
   void dispose() {
+    _realtimeFlushTimer?.cancel();
     _uploadSub?.cancel();
     _deleteSub?.cancel();
     _scrollCtrl.dispose();
@@ -95,42 +106,90 @@ class _GalleryScreenState extends State<GalleryScreen> {
     super.dispose();
   }
 
-  void _onRealtimeMediaUploaded(MediaItemModel media) {
-    if (!mounted) return;
-    if (_filter == _GalleryFilter.trash || _filter == _GalleryFilter.favorite) {
-      return;
+  void _rebuildDayGroups() {
+    final groups = <String, List<int>>{};
+    for (int i = 0; i < _items.length; i++) {
+      final label = _formatDayLabel(
+        _filter == _GalleryFilter.trash
+            ? (_items[i].deletedAt ?? _items[i].takenAt)
+            : _items[i].takenAt,
+      );
+      groups.putIfAbsent(label, () => []).add(i);
     }
-    if (_filter == _GalleryFilter.image && !media.isImage) return;
-    if (_filter == _GalleryFilter.video && !media.isVideo) return;
-    if (_filter == _GalleryFilter.file && !media.isFile) return;
-    if (_selectedAlbum != null && media.albumName != _selectedAlbum) return;
+    _cachedDayGroups = groups.entries.toList();
+  }
+
+  bool _matchesCurrentView(MediaItemModel media) {
+    if (_filter == _GalleryFilter.trash || _filter == _GalleryFilter.favorite) {
+      return false;
+    }
+    if (_filter == _GalleryFilter.image && !media.isImage) return false;
+    if (_filter == _GalleryFilter.video && !media.isVideo) return false;
+    if (_filter == _GalleryFilter.file && !media.isFile) return false;
+    if (_selectedAlbum != null && media.albumName != _selectedAlbum) return false;
     if (_searchQuery.isNotEmpty &&
         !media.fileName.toLowerCase().contains(_searchQuery.toLowerCase())) {
+      return false;
+    }
+    return true;
+  }
+
+  void _onRealtimeMediaUploaded(MediaItemModel media) {
+    if (!mounted) return;
+    if (!_matchesCurrentView(media)) return;
+    if (_items.any((e) => e.id == media.id) ||
+        _pendingRealtimeUploads.any((e) => e.id == media.id)) {
       return;
     }
-    if (_items.any((e) => e.id == media.id)) return;
+
+    _pendingRealtimeUploads.add(media);
+    if (!widget.isActive) return;
+    _realtimeFlushTimer ??= Timer(
+      const Duration(milliseconds: 650),
+      _flushPendingRealtimeUploads,
+    );
+  }
+
+  void _flushPendingRealtimeUploads() {
+    _realtimeFlushTimer?.cancel();
+    _realtimeFlushTimer = null;
+    if (!mounted || _pendingRealtimeUploads.isEmpty) return;
+
+    final batch = List<MediaItemModel>.from(_pendingRealtimeUploads);
+    _pendingRealtimeUploads.clear();
 
     setState(() {
-      _items.insert(0, media);
-      if (media.albumName != null && media.albumName!.isNotEmpty) {
-        final idx = _albums.indexWhere((a) => a.name == media.albumName);
-        if (idx >= 0) {
-          _albums[idx] = CloudAlbumCount(
-            name: _albums[idx].name,
-            count: _albums[idx].count + 1,
-          );
-        } else {
-          _albums.add(CloudAlbumCount(name: media.albumName!, count: 1));
+      bool addedAny = false;
+      for (final media in batch) {
+        if (!_matchesCurrentView(media)) continue;
+        if (_items.any((e) => e.id == media.id)) continue;
+        _items.insert(0, media);
+        addedAny = true;
+        if (media.albumName != null && media.albumName!.isNotEmpty) {
+          final idx = _albums.indexWhere((a) => a.name == media.albumName);
+          if (idx >= 0) {
+            _albums[idx] = CloudAlbumCount(
+              name: _albums[idx].name,
+              count: _albums[idx].count + 1,
+            );
+          } else {
+            _albums.add(CloudAlbumCount(name: media.albumName!, count: 1));
+          }
         }
+      }
+      if (addedAny) {
+        _rebuildDayGroups();
       }
     });
   }
 
   void _onRealtimeMediaDeleted(Set<int> ids) {
     if (!mounted || _filter == _GalleryFilter.trash) return;
+    _pendingRealtimeUploads.removeWhere((e) => ids.contains(e.id));
     if (!_items.any((e) => ids.contains(e.id))) return;
     setState(() {
       _items.removeWhere((e) => ids.contains(e.id));
+      _rebuildDayGroups();
     });
   }
 
@@ -179,7 +238,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
           search: _searchQuery.isEmpty ? null : _searchQuery,
           favorite: _filter == _GalleryFilter.favorite,
           trash: _filter == _GalleryFilter.trash,
-          limit: 60,
+          limit: 42,
         ),
         _api!.fetchAlbums(),
         if (_filter == _GalleryFilter.all &&
@@ -195,11 +254,13 @@ class _GalleryScreenState extends State<GalleryScreen> {
       final memories = results[2] as MemoriesResult?;
 
       if (mounted) {
+        _pendingRealtimeUploads.clear();
         setState(() {
           _items = page.items;
           _nextCursor = page.nextCursor;
           _albums = albums;
           if (memories != null) _memories = memories;
+          _rebuildDayGroups();
           _loading = false;
         });
       }
@@ -231,12 +292,13 @@ class _GalleryScreenState extends State<GalleryScreen> {
         search: _searchQuery.isEmpty ? null : _searchQuery,
         favorite: _filter == _GalleryFilter.favorite,
         trash: _filter == _GalleryFilter.trash,
-        limit: 60,
+        limit: 42,
       );
       if (mounted) {
         setState(() {
           _items.addAll(page.items);
           _nextCursor = page.nextCursor;
+          _rebuildDayGroups();
           _loadingMore = false;
         });
       }
@@ -407,6 +469,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
           _items.removeWhere((e) => _selectedIds.contains(e.id));
           _selectedIds.clear();
           _selectMode = false;
+          _rebuildDayGroups();
         });
       }
     } finally {
@@ -430,6 +493,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
           _items.removeWhere((e) => _selectedIds.contains(e.id));
           _selectedIds.clear();
           _selectMode = false;
+          _rebuildDayGroups();
         });
       }
     } finally {
@@ -474,6 +538,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
           _nextCursor = null;
           _selectedIds.clear();
           _selectMode = false;
+          _rebuildDayGroups();
         });
       }
     } finally {
@@ -1009,17 +1074,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   Widget _buildTimeline() {
-    // Group items by day
-    final groups = <String, List<int>>{};
-    for (int i = 0; i < _items.length; i++) {
-      final label = _formatDayLabel(
-        _filter == _GalleryFilter.trash
-            ? (_items[i].deletedAt ?? _items[i].takenAt)
-            : _items[i].takenAt,
-      );
-      groups.putIfAbsent(label, () => []).add(i);
-    }
-    final entries = groups.entries.toList();
+    final entries = _cachedDayGroups;
     final showMemories = _filter == _GalleryFilter.all &&
         _selectedAlbum == null &&
         _searchQuery.isEmpty &&
@@ -1028,6 +1083,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
     return CustomScrollView(
       controller: _scrollCtrl,
+      scrollCacheExtent: const ScrollCacheExtent.pixels(500),
       slivers: [
         if (showMemories)
           SliverToBoxAdapter(
@@ -1074,6 +1130,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   imageUrl: _api!.thumbUrl(m.id),
                                   httpHeaders: _api!.authHeaders,
                                   fit: BoxFit.cover,
+                                  memCacheWidth: 240,
+                                  fadeInDuration:
+                                      const Duration(milliseconds: 100),
                                 )
                               : const Center(child: Icon(Icons.photo)),
                         ),
@@ -1109,6 +1168,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
               delegate: SliverChildBuilderDelegate(
                 (ctx, idx) {
                   final globalIndex = group.value[idx];
+                  if (globalIndex >= _items.length) {
+                    return const SizedBox.shrink();
+                  }
                   final item = _items[globalIndex];
                   final selected = _selectedIds.contains(item.id);
                   return GestureDetector(
@@ -1141,6 +1203,9 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   imageUrl: _api!.thumbUrl(item.id),
                                   httpHeaders: _api!.authHeaders,
                                   fit: BoxFit.cover,
+                                  memCacheWidth: 320,
+                                  fadeInDuration:
+                                      const Duration(milliseconds: 100),
                                   placeholder: (_, _) => Container(
                                     color: AppTheme.surface2,
                                   ),
@@ -1208,6 +1273,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                   );
                 },
                 childCount: group.value.length,
+                addAutomaticKeepAlives: false,
               ),
             ),
           ),

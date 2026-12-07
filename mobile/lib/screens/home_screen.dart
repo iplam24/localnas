@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -14,12 +15,14 @@ import 'free_space_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final AppConfig config;
+  final bool isActive;
   final VoidCallback onGoToSettings;
   final VoidCallback onGoToAlbums;
 
   const HomeScreen({
     super.key,
     required this.config,
+    this.isActive = true,
     required this.onGoToSettings,
     required this.onGoToAlbums,
   });
@@ -40,6 +43,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _uploadingAnyFile = false;
   String _anyFileStatus = '';
   double _anyFilePct = 0;
+  bool _dirtyWhileInactive = false;
+  Timer? _liveRefreshTimer;
 
   @override
   void initState() {
@@ -52,15 +57,24 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _liveRefreshTimer?.cancel();
     LiveCloudStore.instance.removeListener(_onLiveStoreChanged);
     super.dispose();
   }
 
   void _onLiveStoreChanged() {
     if (!mounted) return;
-    setState(() {
-      _stats = LiveCloudStore.instance.stats;
-      _statsError = LiveCloudStore.instance.statsError;
+    if (!widget.isActive) {
+      _dirtyWhileInactive = true;
+      return;
+    }
+    _liveRefreshTimer ??= Timer(const Duration(milliseconds: 250), () {
+      _liveRefreshTimer = null;
+      if (!mounted) return;
+      setState(() {
+        _stats = LiveCloudStore.instance.stats;
+        _statsError = LiveCloudStore.instance.statsError;
+      });
     });
   }
 
@@ -70,6 +84,12 @@ class _HomeScreenState extends State<HomeScreen> {
     if (oldWidget.config.serverUrl != widget.config.serverUrl ||
         oldWidget.config.deviceToken != widget.config.deviceToken) {
       _refreshOverview();
+    } else if (widget.isActive && !oldWidget.isActive && _dirtyWhileInactive) {
+      _dirtyWhileInactive = false;
+      setState(() {
+        _stats = LiveCloudStore.instance.stats;
+        _statsError = LiveCloudStore.instance.statsError;
+      });
     }
   }
 

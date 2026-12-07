@@ -174,6 +174,7 @@ class SyncEngine {
     int skipped = 0;
     int failed = 0;
     int discoveredPending = 0;
+    DateTime lastFileProgressEmit = DateTime.fromMillisecondsSinceEpoch(0);
 
     Future<void> flushCaches() async {
       if (hashDirty) {
@@ -299,6 +300,13 @@ class SyncEngine {
             fileName: name,
             deviceName: config.deviceName,
             onFileProgress: (pct, speed) {
+              final now = DateTime.now();
+              if (pct < 1.0 &&
+                  now.difference(lastFileProgressEmit) <
+                      const Duration(milliseconds: 180)) {
+                return;
+              }
+              lastFileProgressEmit = now;
               emit(SyncProgress(
                 isRunning: true,
                 totalFiles: discoveredPending,

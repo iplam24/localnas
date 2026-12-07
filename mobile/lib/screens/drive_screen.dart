@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -585,6 +586,7 @@ class _DriveScreenState extends State<DriveScreen>
                         ],
                       )
                     : CustomScrollView(
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(500),
                         slivers: [
                           if (folders.isNotEmpty) ...[
                             const SliverToBoxAdapter(
@@ -641,6 +643,7 @@ class _DriveScreenState extends State<DriveScreen>
                                 delegate: SliverChildBuilderDelegate(
                                   (ctx, i) => _buildFileTile(items, i),
                                   childCount: items.length,
+                                  addAutomaticKeepAlives: false,
                                 ),
                               ),
                             ),
@@ -745,6 +748,8 @@ class _DriveScreenState extends State<DriveScreen>
                           imageUrl: _api.thumbUrl(mid),
                           httpHeaders: _api.authHeaders,
                           fit: BoxFit.cover,
+                          memCacheWidth: 240,
+                          fadeInDuration: const Duration(milliseconds: 100),
                         );
                       }).toList(),
                     )
@@ -921,6 +926,8 @@ class _DriveScreenState extends State<DriveScreen>
                         imageUrl: _api.thumbUrl(item.id),
                         httpHeaders: _api.authHeaders,
                         fit: BoxFit.cover,
+                        memCacheWidth: 320,
+                        fadeInDuration: const Duration(milliseconds: 100),
                       )
                     : Container(
                         color: AppTheme.surface2,

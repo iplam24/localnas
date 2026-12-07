@@ -12,6 +12,8 @@ import 'theme/app_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  PaintingBinding.instance.imageCache.maximumSize = 150;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 80 << 20;
   await BackgroundSyncManager.ensureInitialized();
   runApp(const UpAnhApp());
 }
@@ -79,6 +81,7 @@ class _MainShellState extends State<MainShell> {
     final pages = [
       GalleryScreen(
         config: _config,
+        isActive: _tabIndex == 0,
         onGoToSettings: () => goToTab(4),
       ),
       SwipeReviewScreen(
@@ -87,6 +90,7 @@ class _MainShellState extends State<MainShell> {
       ),
       HomeScreen(
         config: _config,
+        isActive: _tabIndex == 2,
         onGoToSettings: () => goToTab(4),
         onGoToAlbums: () => goToTab(3),
       ),

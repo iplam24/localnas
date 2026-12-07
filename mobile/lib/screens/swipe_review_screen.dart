@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -110,6 +112,12 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
   Map<String, String> _localSyncedCache = {};
   final Map<String, int> _cloudIdBySha = {};
 
+  String? _cloudNextCursor;
+  bool _loadingMoreCloud = false;
+  Timer? _cloudPrecacheTimer;
+  int _activeLocalDecodes = 0;
+  static const int _maxConcurrentLocalDecodes = 2;
+
   @override
   void initState() {
     super.initState();
@@ -138,6 +146,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
 
   @override
   void dispose() {
+    _cloudPrecacheTimer?.cancel();
     _animCtrl.dispose();
     _dragOffset.dispose();
     _api?.close();
@@ -155,6 +164,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
   }
 
   Future<void> _loadDeck() async {
+    _cloudPrecacheTimer?.cancel();
     _animCtrl.stop();
     _dragOffset.value = Offset.zero;
     _isAnimating = false;
@@ -178,6 +188,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
       _hasMoreLocal = false;
       _streamingLocal = false;
       _cloudIdBySha.clear();
+      _cloudNextCursor = null;
+      _loadingMoreCloud = false;
     });
 
     try {
@@ -189,7 +201,9 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
           });
           return;
         }
-        final page = await _api!.fetchMedia(limit: 80);
+        final page = await _api!.fetchMedia(limit: 40);
+        if (!mounted || gen != _loadGeneration) return;
+        _cloudNextCursor = page.nextCursor;
         final cards = page.items.map((m) {
           final dt = DateTime.tryParse(m.takenAt)?.toLocal();
           final dStr =
@@ -321,18 +335,60 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     return cards;
   }
 
+  Future<void> _loadMoreCloudInBackground(int gen) async {
+    if (_mode != SwipeSourceMode.cloud ||
+        _api == null ||
+        _cloudNextCursor == null ||
+        _loadingMoreCloud) {
+      return;
+    }
+    _loadingMoreCloud = true;
+    try {
+      final page = await _api!.fetchMedia(
+        cursor: _cloudNextCursor,
+        limit: 30,
+      );
+      if (!mounted || gen != _loadGeneration || _mode != SwipeSourceMode.cloud) {
+        return;
+      }
+      _cloudNextCursor = page.nextCursor;
+      final more = page.items.map((m) {
+        final dt = DateTime.tryParse(m.takenAt)?.toLocal();
+        final dStr =
+            dt != null ? DateFormat('dd/MM/yyyy').format(dt) : m.takenAt;
+        return _ReviewCard(
+          keyId: 'cloud_${m.id}',
+          title: m.fileName,
+          subtitle: '$dStr • ${_fmtBytes(m.fileSize)}',
+          fileSize: m.fileSize,
+          isVideo: m.isVideo,
+          cloudMedia: m,
+          backedUpOnPc: true,
+          matchingCloudId: m.id,
+        );
+      }).toList();
+      if (more.isNotEmpty) {
+        setState(() => _deck.addAll(more));
+      }
+    } catch (_) {
+    } finally {
+      _loadingMoreCloud = false;
+    }
+  }
+
   Future<void> _hydrateCloudIdsInBackground() async {
     if (_api == null) return;
     try {
       String? next;
-      for (int p = 0; p < 5; p++) {
+      for (int p = 0; p < 2; p++) {
         if (!mounted || _mode != SwipeSourceMode.both) return;
-        final page = await _api!.fetchMedia(cursor: next, limit: 100);
+        final page = await _api!.fetchMedia(cursor: next, limit: 60);
         for (final m in page.items) {
           _cloudIdBySha[m.sha256.toLowerCase()] = m.id;
         }
         next = page.nextCursor;
         if (next == null) break;
+        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
       if (!mounted || _mode != SwipeSourceMode.both) return;
       bool changed = false;
@@ -362,8 +418,8 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
       while (mounted &&
           gen == _loadGeneration &&
           _hasMoreLocal &&
-          _deck.length < _cursorIndex + 120) {
-        const chunkSize = 30;
+          _deck.length < _cursorIndex + 24) {
+        const chunkSize = 16;
         final nextEnd = _localNextStart + chunkSize;
         final assets = await _activeLocalAlbum!
             .getAssetListRange(start: _localNextStart, end: nextEnd);
@@ -388,8 +444,11 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
               }
             }
           }
+          final prevLen = _deck.length;
           setState(() => _deck.addAll(more));
-          _preloadAround(_cursorIndex);
+          if (prevLen < _cursorIndex + 3) {
+            _preloadAround(_cursorIndex);
+          }
         }
       }
     } catch (_) {
@@ -402,43 +461,83 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
   }
 
   void _preloadAround(int index) {
-    // Evict old thumbnails far behind cursor to keep RAM lean
-    if (index > 4) {
-      for (int i = 0; i < index - 4 && i < _deck.length; i++) {
+    // Evict old thumbnails behind cursor to keep RAM lean
+    if (index > 2) {
+      for (int i = 0; i < index - 2 && i < _deck.length; i++) {
         _decodedThumbMemory.remove(_deck[i].keyId);
         _hiResDone.remove(_deck[i].keyId);
       }
     }
+    if (_decodedThumbMemory.length > 8) {
+      final keepKeys = <String>{};
+      final keepStart = (index - 1).clamp(0, _deck.length);
+      final keepEnd = (index + 3).clamp(0, _deck.length);
+      for (int i = keepStart; i < keepEnd; i++) {
+        keepKeys.add(_deck[i].keyId);
+      }
+      _decodedThumbMemory.removeWhere((k, _) => !keepKeys.contains(k));
+      _hiResDone.removeWhere((k) => !keepKeys.contains(k));
+    }
 
-    final end = (index + 5).clamp(0, _deck.length);
+    _cloudPrecacheTimer?.cancel();
+    final end = (index + 3).clamp(0, _deck.length);
     for (int i = index; i < end; i++) {
       final c = _deck[i];
       if (c.localAsset != null) {
-        _ensureLocalThumb(c, highQuality: i <= index + 2);
-      } else if (c.cloudMedia != null && _api != null && mounted) {
-        final url = c.cloudMedia!.isVideo
-            ? _api!.thumbUrl(c.cloudMedia!.id)
-            : _api!.fileUrl(c.cloudMedia!.id);
+        _ensureLocalThumb(c, isTopCard: i == index);
+      } else if (c.cloudMedia != null && _api != null && mounted && i > index) {
         precacheImage(
-          CachedNetworkImageProvider(url, headers: _api!.authHeaders),
+          ResizeImage(
+            CachedNetworkImageProvider(
+              _api!.thumbUrl(c.cloudMedia!.id),
+              headers: _api!.authHeaders,
+            ),
+            width: 480,
+          ),
           context,
         );
       }
     }
+
+    if (index + 1 < _deck.length && _api != null && mounted) {
+      final next = _deck[index + 1];
+      if (next.cloudMedia != null && !next.cloudMedia!.isVideo) {
+        _cloudPrecacheTimer = Timer(const Duration(milliseconds: 220), () {
+          if (!mounted || _api == null || _cursorIndex != index) return;
+          precacheImage(
+            ResizeImage(
+              CachedNetworkImageProvider(
+                _api!.fileUrl(next.cloudMedia!.id),
+                headers: _api!.authHeaders,
+              ),
+              width: 1080,
+            ),
+            context,
+          );
+        });
+      }
+    }
   }
 
-  Future<void> _ensureLocalThumb(_ReviewCard card, {bool highQuality = true}) async {
+  Future<void> _ensureLocalThumb(
+    _ReviewCard card, {
+    required bool isTopCard,
+  }) async {
     if (card.localAsset == null) return;
     if (_hiResDone.contains(card.keyId) || _decodingInFlight.contains(card.keyId)) {
       return;
     }
+    if (_activeLocalDecodes >= _maxConcurrentLocalDecodes && !isTopCard) {
+      return;
+    }
     _decodingInFlight.add(card.keyId);
+    _activeLocalDecodes++;
     try {
-      // Stage 1: Instant micro-thumb from Android MediaStore cache
-      if (!_decodedThumbMemory.containsKey(card.keyId)) {
+      if (isTopCard && !_decodedThumbMemory.containsKey(card.keyId)) {
+        // Stage 1: Instant micro-thumb from Android MediaStore cache
         final fastBytes = await card.localAsset!.thumbnailDataWithSize(
-          const ThumbnailSize.square(220),
-          quality: 70,
+          const ThumbnailSize.square(200),
+          quality: 65,
         );
         if (fastBytes != null && mounted) {
           _decodedThumbMemory[card.keyId] = fastBytes;
@@ -449,26 +548,38 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
         }
       }
 
-      // Stage 2: Crisp high-res card upgrade for top 3 cards
-      if (highQuality && mounted) {
-        final hdBytes = await card.localAsset!.thumbnailDataWithSize(
-          const ThumbnailSize(720, 960),
-          quality: 82,
-        );
-        if (hdBytes != null && mounted) {
-          _decodedThumbMemory[card.keyId] = hdBytes;
-          _hiResDone.add(card.keyId);
-          precacheImage(MemoryImage(hdBytes), context);
-          final idx = _deck.indexWhere((d) => d.keyId == card.keyId);
-          if (idx >= _cursorIndex && idx < _cursorIndex + 3 && mounted) {
-            setState(() {});
-          }
+      if (!mounted) return;
+      final hdBytes = await card.localAsset!.thumbnailDataWithSize(
+        isTopCard ? const ThumbnailSize(640, 854) : const ThumbnailSize(540, 720),
+        quality: isTopCard ? 80 : 78,
+      );
+      if (hdBytes != null && mounted) {
+        _decodedThumbMemory[card.keyId] = hdBytes;
+        _hiResDone.add(card.keyId);
+        final idx = _deck.indexWhere((d) => d.keyId == card.keyId);
+        if (idx >= _cursorIndex && idx < _cursorIndex + 3 && mounted) {
+          setState(() {});
         }
       }
     } catch (_) {
       // Ignore single thumb decode failure
     } finally {
       _decodingInFlight.remove(card.keyId);
+      if (_activeLocalDecodes > 0) {
+        _activeLocalDecodes--;
+      }
+      if (mounted && _activeLocalDecodes < _maxConcurrentLocalDecodes) {
+        final end = (_cursorIndex + 3).clamp(0, _deck.length);
+        for (int i = _cursorIndex; i < end; i++) {
+          final next = _deck[i];
+          if (next.localAsset != null &&
+              !_hiResDone.contains(next.keyId) &&
+              !_decodingInFlight.contains(next.keyId)) {
+            _ensureLocalThumb(next, isTopCard: i == _cursorIndex);
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -658,8 +769,13 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
     }
 
     _preloadAround(_cursorIndex);
-    if (_hasMoreLocal && _deck.length < _cursorIndex + 35) {
+    if (_hasMoreLocal && _deck.length < _cursorIndex + 12) {
       _streamMoreLocalInBackground(_loadGeneration);
+    }
+    if (_mode == SwipeSourceMode.cloud &&
+        _cloudNextCursor != null &&
+        _deck.length < _cursorIndex + 10) {
+      _loadMoreCloudInBackground(_loadGeneration);
     }
   }
 
@@ -1060,9 +1176,6 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
                                           'Xác nhận xóa ${_deleteQueue.length} mục'),
                                     ),
                                   const SizedBox(height: 6),
-          if (_streamingLocal)
-            const LinearProgressIndicator(minHeight: 2),
-          const SizedBox(height: 4),
                                   OutlinedButton.icon(
                                     onPressed: _loadDeck,
                                     icon: const Icon(Icons.refresh),
@@ -1235,6 +1348,7 @@ class _SwipeReviewScreenState extends State<SwipeReviewScreen>
                   api: _api,
                   predecodedBytes: _decodedThumbMemory[card.keyId],
                   onZoomTap: () => _openZoomViewer(card),
+                  isTopCard: true,
                 ),
               ),
             ),
@@ -1338,6 +1452,7 @@ class _CardSurface extends StatelessWidget {
   final ApiClient? api;
   final Uint8List? predecodedBytes;
   final VoidCallback? onZoomTap;
+  final bool isTopCard;
 
   const _CardSurface({
     super.key,
@@ -1345,6 +1460,7 @@ class _CardSurface extends StatelessWidget {
     required this.api,
     this.predecodedBytes,
     this.onZoomTap,
+    this.isTopCard = false,
   });
 
   @override
@@ -1372,18 +1488,33 @@ class _CardSurface extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           if (card.cloudMedia != null && api != null)
-            CachedNetworkImage(
-              imageUrl: card.cloudMedia!.isVideo
-                  ? api!.thumbUrl(card.cloudMedia!.id)
-                  : api!.fileUrl(card.cloudMedia!.id),
-              httpHeaders: api!.authHeaders,
-              fit: BoxFit.cover,
-              fadeInDuration: const Duration(milliseconds: 120),
-              placeholder: (_, _) =>
-                  const Center(child: CircularProgressIndicator()),
-              errorWidget: (_, _, _) =>
-                  const Center(child: Icon(Icons.broken_image, size: 48)),
-            )
+            (!isTopCard || card.cloudMedia!.isVideo)
+                ? CachedNetworkImage(
+                    imageUrl: api!.thumbUrl(card.cloudMedia!.id),
+                    httpHeaders: api!.authHeaders,
+                    fit: BoxFit.cover,
+                    memCacheWidth: 480,
+                    fadeInDuration: const Duration(milliseconds: 100),
+                    placeholder: (_, _) =>
+                        const Center(child: CircularProgressIndicator()),
+                    errorWidget: (_, _, _) =>
+                        const Center(child: Icon(Icons.broken_image, size: 48)),
+                  )
+                : CachedNetworkImage(
+                    imageUrl: api!.fileUrl(card.cloudMedia!.id),
+                    httpHeaders: api!.authHeaders,
+                    fit: BoxFit.cover,
+                    memCacheWidth: 1080,
+                    fadeInDuration: const Duration(milliseconds: 100),
+                    placeholder: (_, _) => CachedNetworkImage(
+                      imageUrl: api!.thumbUrl(card.cloudMedia!.id),
+                      httpHeaders: api!.authHeaders,
+                      fit: BoxFit.cover,
+                      memCacheWidth: 480,
+                    ),
+                    errorWidget: (_, _, _) =>
+                        const Center(child: Icon(Icons.broken_image, size: 48)),
+                  )
           else if (predecodedBytes != null)
             Image.memory(
               predecodedBytes!,
