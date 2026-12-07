@@ -8,6 +8,8 @@ using UpAnh.Server.Options;
 
 namespace UpAnh.Server.Services;
 
+public sealed class InsufficientStorageException(string message) : Exception(message);
+
 public sealed record InitUploadRequest(
     string Sha256,
     string FileName,
@@ -139,7 +141,7 @@ public sealed class UploadService
         using (var sessionCmd = conn.CreateCommand())
         {
             sessionCmd.CommandText = """
-                SELECT upload_id, received_bytes
+                SELECT upload_id, received_bytes, storage_root
                 FROM upload_sessions
                 WHERE sha256 = $sha AND file_size = $size
                 ORDER BY updated_at DESC
@@ -151,39 +153,54 @@ public sealed class UploadService
             if (reader.Read())
             {
                 var existingUploadId = reader.GetString(0);
-                var partPath = GetPartPath(existingUploadId);
-                long actualLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
-                if (!File.Exists(partPath))
+                var existingRoot = reader.IsDBNull(2) ? _storage.VaultPath : reader.GetString(2);
+                reader.Close();
+
+                if (_storage.IsVaultOnline(existingRoot))
                 {
-                    File.Create(partPath).Dispose();
-                    actualLen = 0;
+                    var partPath = GetPartPath(existingUploadId, existingRoot);
+                    long actualLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                    if (!File.Exists(partPath))
+                    {
+                        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(partPath)!);
+                        File.Create(partPath).Dispose();
+                        actualLen = 0;
+                    }
+
+                    using var syncCmd = conn.CreateCommand();
+                    syncCmd.CommandText = "UPDATE upload_sessions SET received_bytes = $bytes, updated_at = $now WHERE upload_id = $id;";
+                    syncCmd.Parameters.AddWithValue("$bytes", actualLen);
+                    syncCmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+                    syncCmd.Parameters.AddWithValue("$id", existingUploadId);
+                    syncCmd.ExecuteNonQuery();
+
+                    return new InitUploadResult(false, existingUploadId, actualLen, _options.ChunkSizeBytes, null);
                 }
 
-                reader.Close();
-                using var syncCmd = conn.CreateCommand();
-                syncCmd.CommandText = "UPDATE upload_sessions SET received_bytes = $bytes, updated_at = $now WHERE upload_id = $id;";
-                syncCmd.Parameters.AddWithValue("$bytes", actualLen);
-                syncCmd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
-                syncCmd.Parameters.AddWithValue("$id", existingUploadId);
-                syncCmd.ExecuteNonQuery();
-
-                return new InitUploadResult(false, existingUploadId, actualLen, _options.ChunkSizeBytes, null);
+                // Old drive went offline mid-upload; drop stale session and pick a new writable drive below
+                using var delOld = conn.CreateCommand();
+                delOld.CommandText = "DELETE FROM upload_sessions WHERE upload_id = $id;";
+                delOld.Parameters.AddWithValue("$id", existingUploadId);
+                delOld.ExecuteNonQuery();
             }
         }
 
+        var targetRoot = _storage.SelectWritableVault(req.FileSize)
+            ?? throw new InsufficientStorageException("Tất cả các ổ cứng đã chọn đều hết dung lượng trống hoặc đang offline.");
+
         var uploadId = Guid.NewGuid().ToString("N");
         var now = DateTime.UtcNow.ToString("O");
-        var newPartPath = GetPartPath(uploadId);
-        System.IO.Directory.CreateDirectory(_storage.StagingDir);
+        var newPartPath = GetPartPath(uploadId, targetRoot);
+        System.IO.Directory.CreateDirectory(Path.GetDirectoryName(newPartPath)!);
         File.Create(newPartPath).Dispose();
 
         using (var insCmd = conn.CreateCommand())
         {
             insCmd.CommandText = """
                 INSERT INTO upload_sessions
-                    (upload_id, sha256, file_name, file_size, mime_type, taken_at, album_name, device_name, received_bytes, created_at, updated_at)
+                    (upload_id, sha256, file_name, file_size, mime_type, taken_at, album_name, device_name, received_bytes, created_at, updated_at, storage_root)
                 VALUES
-                    ($id, $sha, $name, $size, $mime, $taken, $album, $device, 0, $now, $now);
+                    ($id, $sha, $name, $size, $mime, $taken, $album, $device, 0, $now, $now, $root);
                 """;
             insCmd.Parameters.AddWithValue("$id", uploadId);
             insCmd.Parameters.AddWithValue("$sha", sha);
@@ -194,6 +211,7 @@ public sealed class UploadService
             insCmd.Parameters.AddWithValue("$album", (object?)req.AlbumName ?? DBNull.Value);
             insCmd.Parameters.AddWithValue("$device", (object?)req.DeviceName ?? DBNull.Value);
             insCmd.Parameters.AddWithValue("$now", now);
+            insCmd.Parameters.AddWithValue("$root", targetRoot);
             insCmd.ExecuteNonQuery();
         }
 
@@ -203,19 +221,21 @@ public sealed class UploadService
     public async Task<ChunkAppendResult> AppendChunkAsync(string uploadId, long offset, Stream body, CancellationToken ct)
     {
         long expectedFileSize;
+        string storageRoot;
         using (var conn = _db.OpenConnection())
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT file_size FROM upload_sessions WHERE upload_id = $id LIMIT 1;";
+            cmd.CommandText = "SELECT file_size, storage_root FROM upload_sessions WHERE upload_id = $id LIMIT 1;";
             cmd.Parameters.AddWithValue("$id", uploadId);
-            var res = cmd.ExecuteScalar();
-            if (res is null || res == DBNull.Value)
+            using var r = cmd.ExecuteReader();
+            if (!r.Read())
                 return new ChunkAppendResult(false, false, false, 0, 0);
 
-            expectedFileSize = Convert.ToInt64(res);
+            expectedFileSize = r.GetInt64(0);
+            storageRoot = r.IsDBNull(1) ? _storage.VaultPath : r.GetString(1);
         }
 
-        var partPath = GetPartPath(uploadId);
+        var partPath = GetPartPath(uploadId, storageRoot);
         long currentLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
 
         if (offset != currentLen)
@@ -271,7 +291,8 @@ public sealed class UploadService
         if (session is null)
             return new CompleteUploadResult(false, "Upload session không tồn tại.", null);
 
-        var partPath = GetPartPath(uploadId);
+        var storageRoot = string.IsNullOrWhiteSpace(session.StorageRoot) ? _storage.VaultPath : session.StorageRoot;
+        var partPath = GetPartPath(uploadId, storageRoot);
         if (!File.Exists(partPath))
             return new CompleteUploadResult(false, "File tạm không tồn tại.", null);
 
@@ -310,7 +331,7 @@ public sealed class UploadService
         var ext = ResolveExtension(session.FileName, session.MimeType);
         var rootFolder = mediaType == "file" ? "files" : "originals";
         var relDir = $"{rootFolder}/{takenAt:yyyy}/{takenAt:MM}";
-        var fullDir = _storage.ResolveVaultRelativePath(relDir);
+        var fullDir = _storage.ResolvePath(storageRoot, relDir);
         System.IO.Directory.CreateDirectory(fullDir);
 
         var baseName = mediaType == "file"
@@ -318,13 +339,13 @@ public sealed class UploadService
             : $"{takenAt:yyyyMMdd_HHmmss}_{session.Sha256[..8]}";
         var targetName = $"{baseName}{ext}";
         var relPath = $"{relDir}/{targetName}";
-        var targetPath = _storage.ResolveVaultRelativePath(relPath);
+        var targetPath = _storage.ResolvePath(storageRoot, relPath);
         int suffix = 1;
         while (File.Exists(targetPath))
         {
             targetName = $"{baseName}_{suffix}{ext}";
             relPath = $"{relDir}/{targetName}";
-            targetPath = _storage.ResolveVaultRelativePath(relPath);
+            targetPath = _storage.ResolvePath(storageRoot, relPath);
             suffix++;
         }
 
@@ -341,7 +362,7 @@ public sealed class UploadService
         string? thumbRel = null;
         if (suppliedThumbStream is not null)
         {
-            thumbRel = await SaveSuppliedThumbAsync(suppliedThumbStream, suppliedThumbContentType, takenAt, session.Sha256, ct);
+            thumbRel = await SaveSuppliedThumbAsync(suppliedThumbStream, suppliedThumbContentType, takenAt, session.Sha256, storageRoot, ct);
         }
 
         var now = DateTime.UtcNow.ToString("O");
@@ -355,9 +376,9 @@ public sealed class UploadService
                 ins.Transaction = tx;
                 ins.CommandText = """
                     INSERT INTO media_items
-                        (sha256, file_name, relative_path, thumb_path, mime_type, media_type, file_size, width, height, taken_at, uploaded_at, album_name, device_name)
+                        (sha256, file_name, relative_path, thumb_path, mime_type, media_type, file_size, width, height, taken_at, uploaded_at, album_name, device_name, storage_root)
                     VALUES
-                        ($sha, $name, $rel, $thumb, $mime, $mtype, $size, $w, $h, $taken, $uploaded, $album, $device);
+                        ($sha, $name, $rel, $thumb, $mime, $mtype, $size, $w, $h, $taken, $uploaded, $album, $device, $root);
                     SELECT last_insert_rowid();
                     """;
                 ins.Parameters.AddWithValue("$sha", session.Sha256);
@@ -373,6 +394,7 @@ public sealed class UploadService
                 ins.Parameters.AddWithValue("$uploaded", now);
                 ins.Parameters.AddWithValue("$album", (object?)session.AlbumName ?? DBNull.Value);
                 ins.Parameters.AddWithValue("$device", (object?)session.DeviceName ?? DBNull.Value);
+                ins.Parameters.AddWithValue("$root", storageRoot);
                 mediaId = Convert.ToInt64(ins.ExecuteScalar());
             }
 
@@ -408,14 +430,20 @@ public sealed class UploadService
             session.AlbumName,
             session.DeviceName,
             false,
-            null);
+            null,
+            storageRoot);
 
         return new CompleteUploadResult(true, null, item);
     }
 
     public bool AbortUpload(string uploadId)
     {
-        var partPath = GetPartPath(uploadId);
+        string? root = null;
+        using (var conn = _db.OpenConnection())
+        {
+            root = ReadSession(conn, uploadId)?.StorageRoot;
+        }
+        var partPath = GetPartPath(uploadId, root ?? _storage.VaultPath);
         return CleanupSession(uploadId, partPath);
     }
 
@@ -438,10 +466,11 @@ public sealed class UploadService
         return cmd.ExecuteNonQuery() > 0;
     }
 
-    private string GetPartPath(string uploadId)
+    private string GetPartPath(string uploadId, string? storageRoot = null)
     {
         var safeId = new string(uploadId.Where(char.IsLetterOrDigit).ToArray());
-        return Path.Combine(_storage.StagingDir, $"{safeId}.part");
+        var root = string.IsNullOrWhiteSpace(storageRoot) ? _storage.VaultPath : storageRoot;
+        return Path.Combine(root, "staging", $"{safeId}.part");
     }
 
     private static async Task<string> ComputeFileSha256Async(string filePath, CancellationToken ct)
@@ -464,6 +493,7 @@ public sealed class UploadService
         string? contentType,
         DateTime takenAt,
         string sha256,
+        string storageRoot,
         CancellationToken ct)
     {
         using var ms = new MemoryStream();
@@ -485,7 +515,7 @@ public sealed class UploadService
 
         var ext = contentType?.Contains("webp", StringComparison.OrdinalIgnoreCase) == true ? ".webp" : ".jpg";
         var thumbRel = $"thumbs/{takenAt:yyyy}/{takenAt:MM}/{sha256[..16]}{ext}";
-        var thumbFull = _storage.ResolveVaultRelativePath(thumbRel);
+        var thumbFull = _storage.ResolvePath(storageRoot, thumbRel);
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(thumbFull)!);
         await File.WriteAllBytesAsync(thumbFull, ms.ToArray(), ct);
         return thumbRel;
@@ -645,7 +675,7 @@ public sealed class UploadService
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT upload_id, sha256, file_name, file_size, mime_type, taken_at, album_name, device_name, received_bytes, created_at, updated_at
+            SELECT upload_id, sha256, file_name, file_size, mime_type, taken_at, album_name, device_name, received_bytes, created_at, updated_at, storage_root
             FROM upload_sessions
             WHERE upload_id = $id LIMIT 1;
             """;
@@ -665,14 +695,15 @@ public sealed class UploadService
             r.IsDBNull(7) ? null : r.GetString(7),
             r.GetInt64(8),
             r.GetString(9),
-            r.GetString(10));
+            r.GetString(10),
+            r.IsDBNull(11) ? null : r.GetString(11));
     }
 
     private static MediaItem? ReadMediaBySha(Microsoft.Data.Sqlite.SqliteConnection conn, string sha256)
     {
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, sha256, file_name, relative_path, thumb_path, mime_type, media_type, file_size, width, height, taken_at, uploaded_at, album_name, device_name, is_favorite, deleted_at
+            SELECT id, sha256, file_name, relative_path, thumb_path, mime_type, media_type, file_size, width, height, taken_at, uploaded_at, album_name, device_name, is_favorite, deleted_at, storage_root
             FROM media_items
             WHERE sha256 = $sha LIMIT 1;
             """;
@@ -697,6 +728,7 @@ public sealed class UploadService
             r.IsDBNull(12) ? null : r.GetString(12),
             r.IsDBNull(13) ? null : r.GetString(13),
             !r.IsDBNull(14) && r.GetInt64(14) != 0,
-            r.IsDBNull(15) ? null : r.GetString(15));
+            r.IsDBNull(15) ? null : r.GetString(15),
+            r.IsDBNull(16) ? null : r.GetString(16));
     }
 }

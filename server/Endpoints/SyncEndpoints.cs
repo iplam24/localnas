@@ -41,6 +41,10 @@ public static class SyncEndpoints
                     existingMediaId = res.ExistingMediaId
                 });
             }
+            catch (InsufficientStorageException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: 507);
+            }
             catch (ArgumentException ex)
             {
                 return Results.BadRequest(new { error = ex.Message });

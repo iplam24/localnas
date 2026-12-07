@@ -147,7 +147,7 @@ Tham số hỗ trợ:
    icacls "D:\upanh\publish" /grant "IIS AppPool\UPANH:(OI)(CI)RX" /T
    New-NetFirewallRule -DisplayName "UpAnh IIS 9800" -Direction Inbound -Protocol TCP -LocalPort 9800 -Action Allow -Profile Any
    ```
-4. Mở trình duyệt vào `http://localhost:9800`, đăng nhập (`upanh123`), sau đó ngay trong tab **Quản trị & QR -> Chọn ổ cứng & Thư mục lưu trữ**, bấm chọn ổ cứng của bạn (ví dụ `E:\`) và nhấn **Áp dụng ổ lưu trữ này** — hệ thống sẽ tự tạo `.upanh-vault`, cấu trúc thư mục, database SQLite và lưu lựa chọn mà không cần sửa `appsettings.json`.
+4. Mở trình duyệt vào `http://localhost:9800`, đăng nhập (`upanh123`), sau đó ngay trong tab **Quản trị & QR -> Chọn ổ cứng & Tự động chuyển ổ khi đầy (Multi-Drive Pool)**, bấm chọn **một hoặc nhiều ổ cứng** theo thứ tự ưu tiên (`#1 Chính`, `#2 Tràn`, `#3 Tràn`...) và nhấn **Áp dụng danh sách ổ lưu trữ**. Khi ổ #1 còn trống dưới ngưỡng cấu hình (mặc định `2 GB`), server sẽ **tự động ghi tiếp sang ổ #2, #3...** mà vẫn xem chung 1 thư viện ảnh thống nhất.
 
 ---
 
@@ -189,8 +189,9 @@ Tham số hỗ trợ:
 | | `POST /api/media/batch-restore` | Khôi phục hàng loạt từ Thùng rác |
 | | `POST /api/media/trash/empty` | Dọn sạch Thùng rác giải phóng ổ cứng |
 | | `GET /api/stats` | Dung lượng ổ đĩa, số ảnh/video/file/thùng rác, RAM tiến trình |
-| **Admin** | `GET /api/admin/drives` | Liệt kê ổ đĩa sẵn sàng trên PC & trạng thái Vault |
-| | `POST /api/admin/vault` | Chọn / chuyển đổi ổ cứng & thư mục lưu trữ trực tiếp từ Web |
+| **Admin** | `GET /api/admin/drives` | Liệt kê ổ đĩa sẵn sàng trên PC & trạng thái Multi-Drive Pool |
+| | `POST /api/admin/vault-pool` | Cấu hình danh sách nhiều ổ đĩa theo thứ tự ưu tiên & ngưỡng tràn |
+| | `POST /api/admin/vault` | Chọn nhanh 1 ổ cứng / thư mục lưu trữ trực tiếp từ Web |
 | | `GET /api/admin/network-info` | Tự nhận diện IP Tailscale & LAN của PC |
 | | `POST /api/admin/pairing-qr` | Sinh Device Token + QR code (tự đổi `localhost` -> Tailscale IP) |
 | | `GET/DELETE /api/admin/tokens` | Quản lý & thu hồi quyền thiết bị |

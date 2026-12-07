@@ -82,11 +82,12 @@ public sealed class ThumbnailQueue : BackgroundService
         string? mediaType;
         string? existingThumb;
         string? takenAtStr;
+        string? storageRoot;
 
         using (var conn = _db.OpenConnection())
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT sha256, relative_path, media_type, thumb_path, taken_at FROM media_items WHERE id = $id LIMIT 1;";
+            cmd.CommandText = "SELECT sha256, relative_path, media_type, thumb_path, taken_at, storage_root FROM media_items WHERE id = $id LIMIT 1;";
             cmd.Parameters.AddWithValue("$id", mediaId);
             using var reader = cmd.ExecuteReader();
             if (!reader.Read())
@@ -97,18 +98,19 @@ public sealed class ThumbnailQueue : BackgroundService
             mediaType = reader.GetString(2);
             existingThumb = reader.IsDBNull(3) ? null : reader.GetString(3);
             takenAtStr = reader.GetString(4);
+            storageRoot = reader.IsDBNull(5) ? null : reader.GetString(5);
         }
 
         if (mediaType != "image" || !string.IsNullOrEmpty(existingThumb))
             return;
 
-        var sourcePath = _storage.ResolveVaultRelativePath(relPath);
+        var sourcePath = _storage.ResolvePath(storageRoot, relPath);
         if (!File.Exists(sourcePath))
             return;
 
         var takenAt = DateTime.TryParse(takenAtStr, out var dt) ? dt.ToUniversalTime() : DateTime.UtcNow;
         var thumbRel = $"thumbs/{takenAt:yyyy}/{takenAt:MM}/{sha256[..16]}.webp";
-        var thumbFull = _storage.ResolveVaultRelativePath(thumbRel);
+        var thumbFull = _storage.ResolvePath(storageRoot, thumbRel);
         Directory.CreateDirectory(Path.GetDirectoryName(thumbFull)!);
 
         int width;

@@ -201,6 +201,8 @@ public sealed class UpAnhDb
 
             EnsureColumn(conn, "media_items", "is_favorite", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumn(conn, "media_items", "deleted_at", "TEXT");
+            EnsureColumn(conn, "media_items", "storage_root", "TEXT");
+            EnsureColumn(conn, "upload_sessions", "storage_root", "TEXT");
 
             using var idxCmd = conn.CreateCommand();
             idxCmd.CommandText = """

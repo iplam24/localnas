@@ -11,7 +11,7 @@ public sealed record BatchIdsRequest(List<long> Ids, bool Permanent = false);
 public static class MediaEndpoints
 {
     private const string MediaSelectColumns =
-        "id, sha256, file_name, relative_path, thumb_path, mime_type, media_type, file_size, width, height, taken_at, uploaded_at, album_name, device_name, is_favorite, deleted_at";
+        "id, sha256, file_name, relative_path, thumb_path, mime_type, media_type, file_size, width, height, taken_at, uploaded_at, album_name, device_name, is_favorite, deleted_at, storage_root";
 
     private static MediaItem ReadMediaItem(SqliteDataReader r) => new(
         r.GetInt64(0),
@@ -29,7 +29,8 @@ public static class MediaEndpoints
         r.IsDBNull(12) ? null : r.GetString(12),
         r.IsDBNull(13) ? null : r.GetString(13),
         !r.IsDBNull(14) && r.GetInt64(14) != 0,
-        r.IsDBNull(15) ? null : r.GetString(15));
+        r.IsDBNull(15) ? null : r.GetString(15),
+        r.IsDBNull(16) ? null : r.GetString(16));
 
     public static void MapMediaEndpoints(this WebApplication app)
     {
@@ -205,20 +206,25 @@ public static class MediaEndpoints
             if (!auth.IsAuthorized(ctx))
                 return Results.Unauthorized();
 
-            string? thumbRel;
+            string? thumbRel = null;
+            string? storageRoot = null;
             using (var conn = db.OpenConnection())
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT thumb_path FROM media_items WHERE id = $id LIMIT 1;";
+                cmd.CommandText = "SELECT thumb_path, storage_root FROM media_items WHERE id = $id LIMIT 1;";
                 cmd.Parameters.AddWithValue("$id", id);
-                var val = cmd.ExecuteScalar();
-                thumbRel = val is null || val == DBNull.Value ? null : val.ToString();
+                using var r = cmd.ExecuteReader();
+                if (r.Read())
+                {
+                    thumbRel = r.IsDBNull(0) ? null : r.GetString(0);
+                    storageRoot = r.IsDBNull(1) ? null : r.GetString(1);
+                }
             }
 
             if (string.IsNullOrEmpty(thumbRel))
                 return Results.NotFound();
 
-            var fullPath = storage.ResolveVaultRelativePath(thumbRel);
+            var fullPath = storage.ResolvePath(storageRoot, thumbRel);
             if (!File.Exists(fullPath))
                 return Results.NotFound();
 
@@ -240,11 +246,12 @@ public static class MediaEndpoints
             string? relPath;
             string? fileName;
             string? mimeType;
+            string? storageRoot;
 
             using (var conn = db.OpenConnection())
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT relative_path, file_name, mime_type FROM media_items WHERE id = $id LIMIT 1;";
+                cmd.CommandText = "SELECT relative_path, file_name, mime_type, storage_root FROM media_items WHERE id = $id LIMIT 1;";
                 cmd.Parameters.AddWithValue("$id", id);
                 using var r = cmd.ExecuteReader();
                 if (!r.Read())
@@ -253,9 +260,10 @@ public static class MediaEndpoints
                 relPath = r.GetString(0);
                 fileName = r.GetString(1);
                 mimeType = r.GetString(2);
+                storageRoot = r.IsDBNull(3) ? null : r.GetString(3);
             }
 
-            var fullPath = storage.ResolveVaultRelativePath(relPath);
+            var fullPath = storage.ResolvePath(storageRoot, relPath);
             if (!File.Exists(fullPath))
                 return Results.NotFound();
 
@@ -451,10 +459,14 @@ public static class MediaEndpoints
             }
 
             var proc = Process.GetCurrentProcess();
+            var poolDrives = storage.GetPoolStatuses();
             return Results.Ok(new
             {
                 storageOnline = true,
                 vaultPath = storage.VaultPath,
+                vaultPaths = storage.VaultPaths,
+                minFreeSpaceGb = storage.MinFreeSpaceGb,
+                poolDrives,
                 driveTotalBytes = drive?.TotalBytes ?? 0,
                 driveFreeBytes = drive?.FreeBytes ?? 0,
                 totalPhotos,
@@ -472,7 +484,7 @@ public static class MediaEndpoints
 
     private static List<(long Id, long FileSize)> PermanentlyDeleteIds(UpAnhDb db, StorageGuard storage, List<long> ids)
     {
-        var targets = new List<(long Id, string RelPath, string? ThumbRel, long FileSize)>();
+        var targets = new List<(long Id, string RelPath, string? ThumbRel, long FileSize, string? StorageRoot)>();
 
         using (var conn = db.OpenConnection())
         {
@@ -489,7 +501,7 @@ public static class MediaEndpoints
                         paramNames.Add(p);
                         sel.Parameters.AddWithValue(p, slice[j]);
                     }
-                    sel.CommandText = $"SELECT id, relative_path, thumb_path, file_size FROM media_items WHERE id IN ({string.Join(",", paramNames)});";
+                    sel.CommandText = $"SELECT id, relative_path, thumb_path, file_size, storage_root FROM media_items WHERE id IN ({string.Join(",", paramNames)});";
                     using var r = sel.ExecuteReader();
                     while (r.Read())
                     {
@@ -497,7 +509,8 @@ public static class MediaEndpoints
                             r.GetInt64(0),
                             r.GetString(1),
                             r.IsDBNull(2) ? null : r.GetString(2),
-                            r.GetInt64(3)));
+                            r.GetInt64(3),
+                            r.IsDBNull(4) ? null : r.GetString(4)));
                     }
                 }
 
@@ -522,12 +535,12 @@ public static class MediaEndpoints
             {
                 if (!string.IsNullOrEmpty(t.RelPath))
                 {
-                    var origFull = storage.ResolveVaultRelativePath(t.RelPath);
+                    var origFull = storage.ResolvePath(t.StorageRoot, t.RelPath);
                     if (File.Exists(origFull)) File.Delete(origFull);
                 }
                 if (!string.IsNullOrEmpty(t.ThumbRel))
                 {
-                    var thumbFull = storage.ResolveVaultRelativePath(t.ThumbRel);
+                    var thumbFull = storage.ResolvePath(t.StorageRoot, t.ThumbRel);
                     if (File.Exists(thumbFull)) File.Delete(thumbFull);
                 }
             }

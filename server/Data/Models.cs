@@ -16,7 +16,8 @@ public sealed record MediaItem(
     string? AlbumName,
     string? DeviceName,
     bool IsFavorite = false,
-    string? DeletedAt = null
+    string? DeletedAt = null,
+    string? StorageRoot = null
 );
 
 public sealed record UploadSession(
@@ -30,7 +31,8 @@ public sealed record UploadSession(
     string? DeviceName,
     long ReceivedBytes,
     string CreatedAt,
-    string UpdatedAt
+    string UpdatedAt,
+    string? StorageRoot = null
 );
 
 public sealed record DeviceTokenInfo(

@@ -12,4 +12,5 @@ public sealed class UpAnhOptions
     public int ThumbnailMaxWidth { get; set; } = 400;
     public int ThumbnailQuality { get; set; } = 78;
     public bool AutoCreateVaultMarker { get; set; } = false;
+    public string? VaultConfigFile { get; set; }
 }

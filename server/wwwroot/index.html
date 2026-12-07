@@ -97,25 +97,35 @@
     <!-- Admin Tab -->
     <main id="tab-admin" class="main-content hidden">
       <div class="admin-grid">
-        <!-- Drive & Storage Picker -->
+        <!-- Drive & Storage Pool Picker -->
         <section class="card card-wide">
           <div class="card-head-row">
             <div>
-              <h2>Chọn ổ cứng &amp; Thư mục lưu trữ</h2>
-              <p class="muted" style="margin:0">Bấm chọn 1 ổ đĩa bên dưới (hoặc nhập đường dẫn thư mục riêng) rồi nhấn Áp dụng — không cần sửa file config hay chạy PowerShell.</p>
+              <h2>Chọn ổ cứng &amp; Tự động chuyển ổ khi đầy (Multi-Drive Pool)</h2>
+              <p class="muted" style="margin:0">Bấm chọn <strong>nhiều ổ đĩa</strong> bên dưới (hết ổ #1 hệ thống tự đẩy tiếp sang ổ #2, #3...) — không cần sửa file config hay chạy PowerShell.</p>
             </div>
             <button id="refresh-drives-btn" class="btn btn-ghost btn-sm" type="button">Quét lại ổ đĩa</button>
           </div>
           <div id="drives-list" class="drives-grid"></div>
           <form id="vault-form" class="vault-form">
-            <div class="vault-input-row">
-              <input id="vault-path-input" type="text" required placeholder="Ví dụ: E:\UpAnhVault" />
-              <button type="submit" id="vault-save-btn" class="btn btn-primary">Áp dụng ổ lưu trữ này</button>
+            <div class="pool-header-row">
+              <strong>Thứ tự ưu tiên ghi file:</strong>
+              <button type="button" id="add-custom-vault-btn" class="btn btn-ghost btn-sm">+ Thêm thư mục tùy chỉnh</button>
             </div>
-            <label class="checkbox-row">
-              <input id="vault-copy-auth" type="checkbox" checked />
-              <span>Giữ nguyên mật khẩu &amp; thiết bị đã ghép nối khi chuyển sang ổ mới</span>
-            </label>
+            <div id="pool-selected-list" class="pool-list"></div>
+            <div class="vault-options-row">
+              <label class="inline-num-label">
+                <span>Chừa trống tối thiểu trước khi chuyển sang ổ kế (GB):</span>
+                <input id="min-free-gb-input" type="number" min="0" max="500" value="2" />
+              </label>
+              <label class="checkbox-row">
+                <input id="vault-copy-auth" type="checkbox" checked />
+                <span>Giữ nguyên mật khẩu &amp; thiết bị đã ghép nối khi đổi ổ #1</span>
+              </label>
+            </div>
+            <div>
+              <button type="submit" id="vault-save-btn" class="btn btn-primary">Áp dụng danh sách ổ lưu trữ</button>
+            </div>
             <p id="vault-msg" class="small-msg"></p>
           </form>
         </section>

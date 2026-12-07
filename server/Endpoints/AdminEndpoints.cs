@@ -11,6 +11,7 @@ public sealed record CreateTokenRequest(string Name);
 public sealed record PairingQrRequest(string ServerUrl, string? DeviceName);
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 public sealed record SwitchVaultRequest(string VaultPath, bool CopyAuth = true);
+public sealed record SetVaultPoolRequest(List<string> VaultPaths, int MinFreeSpaceGb = 2, bool CopyAuth = true);
 
 internal sealed record NetworkInfoResult(
     string RecommendedUrl,
@@ -33,9 +34,58 @@ public static class AdminEndpoints
             return Results.Ok(new
             {
                 currentVaultPath = storage.VaultPath,
+                vaultPaths = storage.VaultPaths,
+                minFreeSpaceGb = storage.MinFreeSpaceGb,
+                activeWriteVault = storage.SelectWritableVault(0),
+                poolDrives = storage.GetPoolStatuses(),
                 storageOnline = storage.IsOnline(),
                 drives = storage.ListDrives()
             });
+        });
+
+        app.MapPost("/api/admin/vault-pool", (SetVaultPoolRequest req, HttpContext ctx, StorageGuard storage, UpAnhDb db, AuthService auth) =>
+        {
+            if (!auth.IsAdmin(ctx))
+                return Results.Unauthorized();
+
+            var oldPrimaryDb = storage.IsOnline() ? storage.DbPath : null;
+            try
+            {
+                storage.SetVaultPool(req.VaultPaths ?? [], req.MinFreeSpaceGb);
+                if (!string.Equals(oldPrimaryDb, storage.DbPath, StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(storage.DbPath))
+                {
+                    db.ResetForVaultSwitch();
+                    db.EnsureInitialized();
+                    if (req.CopyAuth && !string.IsNullOrEmpty(oldPrimaryDb))
+                    {
+                        db.CopyAuthTablesFrom(oldPrimaryDb);
+                    }
+                }
+                auth.SetSessionCookie(ctx);
+                return Results.Ok(new
+                {
+                    ok = true,
+                    vaultPath = storage.VaultPath,
+                    vaultPaths = storage.VaultPaths,
+                    minFreeSpaceGb = storage.MinFreeSpaceGb,
+                    activeWriteVault = storage.SelectWritableVault(0),
+                    poolDrives = storage.GetPoolStatuses(),
+                    storageOnline = storage.IsOnline()
+                });
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                var target = ex.Data["TargetPath"]?.ToString() ?? string.Join(", ", req.VaultPaths ?? []);
+                return Results.Json(new
+                {
+                    error = $"IIS chưa có quyền ghi vào \"{target}\". Hãy mở PowerShell (Admin) chạy: icacls \"{target}\" /grant \"IIS AppPool\\UPANH:(OI)(CI)M\" /T"
+                }, statusCode: 403);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
         });
 
         app.MapPost("/api/admin/vault", (SwitchVaultRequest req, HttpContext ctx, StorageGuard storage, UpAnhDb db, AuthService auth) =>

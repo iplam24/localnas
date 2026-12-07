@@ -44,20 +44,20 @@ public sealed class StagingCleanupService : BackgroundService
             return;
 
         var cutoff = DateTime.UtcNow.AddHours(-_options.StagingTtlHours).ToString("O");
-        var expiredIds = new List<string>();
+        var expired = new List<(string Id, string? Root)>();
 
         using (var conn = _db.OpenConnection())
         {
             using (var sel = conn.CreateCommand())
             {
-                sel.CommandText = "SELECT upload_id FROM upload_sessions WHERE updated_at < $cutoff;";
+                sel.CommandText = "SELECT upload_id, storage_root FROM upload_sessions WHERE updated_at < $cutoff;";
                 sel.Parameters.AddWithValue("$cutoff", cutoff);
                 using var r = sel.ExecuteReader();
                 while (r.Read())
-                    expiredIds.Add(r.GetString(0));
+                    expired.Add((r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)));
             }
 
-            if (expiredIds.Count > 0)
+            if (expired.Count > 0)
             {
                 using var del = conn.CreateCommand();
                 del.CommandText = "DELETE FROM upload_sessions WHERE updated_at < $cutoff;";
@@ -66,9 +66,10 @@ public sealed class StagingCleanupService : BackgroundService
             }
         }
 
-        foreach (var id in expiredIds)
+        foreach (var (id, root) in expired)
         {
-            var partPath = Path.Combine(_storage.StagingDir, $"{id}.part");
+            var baseRoot = string.IsNullOrWhiteSpace(root) ? _storage.VaultPath : root;
+            var partPath = Path.Combine(baseRoot, "staging", $"{id}.part");
             if (File.Exists(partPath))
             {
                 File.Delete(partPath);

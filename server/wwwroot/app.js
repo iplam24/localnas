@@ -10,6 +10,9 @@
     search: "",
     lbIndex: -1,
     lastQrToken: "",
+    selectedVaultPaths: [],
+    availableDrives: [],
+    activeWriteVault: "",
   };
 
   function formatBytes(bytes) {
@@ -209,29 +212,42 @@
     // Admin actions
     $("refresh-drives-btn").addEventListener("click", loadDrives);
 
+    $("add-custom-vault-btn").addEventListener("click", () => {
+      state.selectedVaultPaths.push("D:\\UpAnhVault");
+      renderDrivePool();
+    });
+
     $("vault-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const msg = $("vault-msg");
       const btn = $("vault-save-btn");
-      const vaultPath = $("vault-path-input").value.trim();
+      const vaultPaths = state.selectedVaultPaths.map((p) => p.trim()).filter(Boolean);
+      const minFreeSpaceGb = Math.max(0, parseInt($("min-free-gb-input").value || "2", 10) || 0);
       const copyAuth = $("vault-copy-auth").checked;
-      msg.textContent = "Đang kiểm tra quyền ghi và chuyển ổ lưu trữ...";
+      if (vaultPaths.length === 0) {
+        msg.textContent = "Hãy chọn ít nhất 1 ổ cứng hoặc thư mục lưu trữ.";
+        msg.style.color = "#f87171";
+        return;
+      }
+
+      msg.textContent = "Đang kiểm tra quyền ghi và cấu hình các ổ lưu trữ...";
       msg.style.color = "var(--muted)";
       btn.disabled = true;
 
       try {
-        const res = await apiFetch("/api/admin/vault", {
+        const res = await apiFetch("/api/admin/vault-pool", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ vaultPath, copyAuth }),
+          body: JSON.stringify({ vaultPaths, minFreeSpaceGb, copyAuth }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          msg.textContent = data.error || "Không áp dụng được ổ đĩa này.";
+          msg.textContent = data.error || "Không áp dụng được danh sách ổ đĩa này.";
           msg.style.color = "#f87171";
           return;
         }
-        msg.textContent = `Đã chuyển ổ lưu trữ sang "${data.vaultPath}" thành công!`;
+        const activeTarget = data.activeWriteVault || (data.vaultPaths || [])[0] || "";
+        msg.textContent = `Đã lưu ${(data.vaultPaths || []).length} ổ! Đang ghi file mới vào: ${activeTarget}`;
         msg.style.color = "#6ee7b7";
         await Promise.all([loadDrives(), loadStats(), loadTokens(), loadAlbums(), loadGallery(true)]);
       } catch (err) {
@@ -580,44 +596,138 @@
       const res = await apiFetch("/api/admin/drives");
       if (!res.ok) return;
       const data = await res.json();
-      const input = $("vault-path-input");
-      if (data.currentVaultPath) {
-        input.value = data.currentVaultPath;
+      state.availableDrives = data.drives || [];
+      state.selectedVaultPaths = Array.isArray(data.vaultPaths) && data.vaultPaths.length > 0
+        ? [...data.vaultPaths]
+        : (data.currentVaultPath ? [data.currentVaultPath] : []);
+      state.activeWriteVault = data.activeWriteVault || "";
+      if (typeof data.minFreeSpaceGb === "number") {
+        $("min-free-gb-input").value = String(data.minFreeSpaceGb);
       }
-
-      const list = $("drives-list");
-      list.innerHTML = "";
-      for (const d of data.drives || []) {
-        const used = d.totalBytes > 0 ? d.totalBytes - d.freeBytes : 0;
-        const pct = d.totalBytes > 0 ? Math.min(100, Math.round((used / d.totalBytes) * 100)) : 0;
-
-        const card = document.createElement("div");
-        card.className = `drive-card${d.isCurrent ? " selected" : ""}`;
-        card.innerHTML = `
-          <div class="drive-top">
-            <span class="drive-name">💽 ${escapeHtml(d.name)} (${escapeHtml(d.label)})</span>
-            <div class="drive-badges">
-              ${d.isCurrent ? '<span class="drive-badge active">Đang dùng</span>' : ""}
-              ${d.hasExistingVault ? '<span class="drive-badge vault">Có sẵn Vault</span>' : ""}
-            </div>
-          </div>
-          <div class="progress-track">
-            <div class="progress-fill" style="width:${pct}%"></div>
-          </div>
-          <div class="muted" style="font-size:12px">
-            Trống ${formatBytes(d.freeBytes)} / ${formatBytes(d.totalBytes)} • ${escapeHtml(d.format || d.driveType)}
-          </div>
-        `;
-        card.addEventListener("click", () => {
-          document.querySelectorAll(".drive-card").forEach((c) => c.classList.remove("selected"));
-          card.classList.add("selected");
-          input.value = d.isCurrent && data.currentVaultPath ? data.currentVaultPath : d.suggestedVaultPath;
-        });
-        list.appendChild(card);
-      }
+      renderDrivePool();
     } catch {
       // ignore
     }
+  }
+
+  function renderDrivePool() {
+    const list = $("drives-list");
+    list.innerHTML = "";
+    for (const d of state.availableDrives) {
+      const used = d.totalBytes > 0 ? d.totalBytes - d.freeBytes : 0;
+      const pct = d.totalBytes > 0 ? Math.min(100, Math.round((used / d.totalBytes) * 100)) : 0;
+      const rootLower = (d.root || "").toLowerCase();
+      const matchedIdx = state.selectedVaultPaths.findIndex((p) =>
+        p.trim().toLowerCase().startsWith(rootLower)
+      );
+      const isSelected = matchedIdx >= 0;
+
+      const card = document.createElement("div");
+      card.className = `drive-card${isSelected ? " selected" : ""}`;
+      card.innerHTML = `
+        <div class="drive-top">
+          <span class="drive-name">💽 ${escapeHtml(d.name)} (${escapeHtml(d.label)})</span>
+          <div class="drive-badges">
+            ${isSelected ? `<span class="drive-badge active">#${matchedIdx + 1} Đã chọn</span>` : ""}
+            ${d.hasExistingVault ? '<span class="drive-badge vault">Có sẵn Vault</span>' : ""}
+          </div>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width:${pct}%"></div>
+        </div>
+        <div class="muted" style="font-size:12px">
+          Trống ${formatBytes(d.freeBytes)} / ${formatBytes(d.totalBytes)} • ${escapeHtml(d.format || d.driveType)}
+        </div>
+      `;
+      card.addEventListener("click", () => {
+        if (matchedIdx >= 0) {
+          if (state.selectedVaultPaths.length <= 1) {
+            $("vault-msg").textContent = "Phải giữ lại ít nhất 1 ổ đĩa lưu trữ.";
+            $("vault-msg").style.color = "#f87171";
+            return;
+          }
+          state.selectedVaultPaths.splice(matchedIdx, 1);
+        } else {
+          state.selectedVaultPaths.push(d.suggestedVaultPath);
+        }
+        renderDrivePool();
+      });
+      list.appendChild(card);
+    }
+
+    const poolList = $("pool-selected-list");
+    poolList.innerHTML = "";
+    state.selectedVaultPaths.forEach((p, idx) => {
+      const isActiveWrite = state.activeWriteVault &&
+        p.trim().toLowerCase() === state.activeWriteVault.trim().toLowerCase();
+      const row = document.createElement("div");
+      row.className = "pool-row";
+
+      const badge = document.createElement("span");
+      badge.className = `pool-order-badge${idx === 0 ? " primary" : ""}`;
+      badge.textContent = idx === 0 ? "#1 Chính (DB)" : `#${idx + 1} Tràn`;
+      row.appendChild(badge);
+
+      const input = document.createElement("input");
+      input.type = "text";
+      input.value = p;
+      input.required = true;
+      input.addEventListener("input", (e) => {
+        state.selectedVaultPaths[idx] = e.target.value;
+      });
+      row.appendChild(input);
+
+      if (isActiveWrite) {
+        const activeTag = document.createElement("span");
+        activeTag.className = "drive-badge active";
+        activeTag.textContent = "Đang ghi";
+        row.appendChild(activeTag);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "pool-row-actions";
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "btn btn-ghost btn-sm";
+      upBtn.textContent = "↑";
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", () => {
+        const tmp = state.selectedVaultPaths[idx - 1];
+        state.selectedVaultPaths[idx - 1] = state.selectedVaultPaths[idx];
+        state.selectedVaultPaths[idx] = tmp;
+        renderDrivePool();
+      });
+
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.className = "btn btn-ghost btn-sm";
+      downBtn.textContent = "↓";
+      downBtn.disabled = idx === state.selectedVaultPaths.length - 1;
+      downBtn.addEventListener("click", () => {
+        const tmp = state.selectedVaultPaths[idx + 1];
+        state.selectedVaultPaths[idx + 1] = state.selectedVaultPaths[idx];
+        state.selectedVaultPaths[idx] = tmp;
+        renderDrivePool();
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.textContent = "✕";
+      delBtn.disabled = state.selectedVaultPaths.length <= 1;
+      delBtn.addEventListener("click", () => {
+        if (state.selectedVaultPaths.length <= 1) return;
+        state.selectedVaultPaths.splice(idx, 1);
+        renderDrivePool();
+      });
+
+      actions.appendChild(upBtn);
+      actions.appendChild(downBtn);
+      actions.appendChild(delBtn);
+      row.appendChild(actions);
+      poolList.appendChild(row);
+    });
   }
 
   async function loadNetworkInfo() {
@@ -668,7 +778,10 @@
       $("stat-counts").textContent = `${s.totalPhotos} ảnh / ${s.totalVideos} video / ${s.totalFiles || 0} file`;
       $("stat-used").textContent = formatBytes(s.totalBytes);
       $("stat-ram").textContent = `${(s.workingSetBytes / (1024 * 1024)).toFixed(1)} MB`;
-      $("stat-vault-path").textContent = s.vaultPath || "--";
+      const extraCount = Array.isArray(s.vaultPaths) && s.vaultPaths.length > 1 ? s.vaultPaths.length - 1 : 0;
+      $("stat-vault-path").textContent = extraCount > 0
+        ? `${s.vaultPath || "--"} (+${extraCount} ổ dự phòng)`
+        : (s.vaultPath || "--");
 
       if (s.driveTotalBytes > 0) {
         const usedDrive = s.driveTotalBytes - s.driveFreeBytes;
