@@ -56,6 +56,7 @@ public static class AdminEndpoints
                     !File.Exists(storage.DbPath))
                 {
                     db.ResetForVaultSwitch();
+                    auth.ClearCaches();
                     db.EnsureInitialized();
                     if (req.CopyAuth && !string.IsNullOrEmpty(oldPrimaryDb))
                     {
@@ -98,6 +99,7 @@ public static class AdminEndpoints
             {
                 storage.SwitchVaultPath(req.VaultPath ?? string.Empty);
                 db.ResetForVaultSwitch();
+                auth.ClearCaches();
                 db.EnsureInitialized();
                 if (req.CopyAuth && !string.IsNullOrEmpty(oldDbPath))
                 {

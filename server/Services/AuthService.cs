@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
@@ -17,11 +18,28 @@ public sealed class AuthService
     private readonly UpAnhOptions _options;
     private readonly byte[] _offlineFallbackSecret = RandomNumberGenerator.GetBytes(32);
 
+    private readonly ConcurrentDictionary<string, (long Id, DateTime CachedAtUtc)> _tokenCache = new();
+    private readonly ConcurrentDictionary<long, DateTime> _lastUsedUpdatedAt = new();
+    private readonly object _secretLock = new();
+    private string? _cachedSecretVaultPath;
+    private byte[]? _cachedSecretBytes;
+
     public AuthService(UpAnhDb db, StorageGuard storage, IOptions<UpAnhOptions> options)
     {
         _db = db;
         _storage = storage;
         _options = options.Value;
+    }
+
+    public void ClearCaches()
+    {
+        _tokenCache.Clear();
+        _lastUsedUpdatedAt.Clear();
+        lock (_secretLock)
+        {
+            _cachedSecretVaultPath = null;
+            _cachedSecretBytes = null;
+        }
     }
 
     public static string HashSecret(string raw) => HashPassword(raw);
@@ -39,19 +57,15 @@ public sealed class AuthService
         if (string.IsNullOrEmpty(payload) || string.IsNullOrEmpty(sig))
             return false;
 
-        if (_storage.IsOnline())
+        var expectedDb = GetExistingCookieSigningSecretBytes();
+        if (expectedDb is not null)
         {
-            using var conn = _db.OpenConnection();
-            var secretHex = GetSetting(conn, CookieSigningSecretKey);
-            if (!string.IsNullOrEmpty(secretHex))
+            var expectedDbSig = ComputeHmac(expectedDb, payload);
+            if (CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(sig),
+                Encoding.UTF8.GetBytes(expectedDbSig)))
             {
-                var expectedDbSig = ComputeHmac(Convert.FromHexString(secretHex), payload);
-                if (CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(sig),
-                    Encoding.UTF8.GetBytes(expectedDbSig)))
-                {
-                    return true;
-                }
+                return true;
             }
         }
 
@@ -61,13 +75,58 @@ public sealed class AuthService
             Encoding.UTF8.GetBytes(expectedOfflineSig));
     }
 
+    private byte[]? GetExistingCookieSigningSecretBytes()
+    {
+        if (!_storage.IsOnline())
+            return null;
+
+        var currentVault = _storage.VaultPath;
+        lock (_secretLock)
+        {
+            if (_cachedSecretBytes is not null &&
+                string.Equals(_cachedSecretVaultPath, currentVault, StringComparison.OrdinalIgnoreCase))
+            {
+                return _cachedSecretBytes;
+            }
+        }
+
+        using var conn = _db.OpenConnection();
+        var secretHex = GetSetting(conn, CookieSigningSecretKey);
+        if (string.IsNullOrEmpty(secretHex))
+            return null;
+
+        var bytes = Convert.FromHexString(secretHex);
+        lock (_secretLock)
+        {
+            _cachedSecretVaultPath = currentVault;
+            _cachedSecretBytes = bytes;
+        }
+        return bytes;
+    }
+
     private byte[] GetCookieSigningSecretBytes()
     {
         if (_storage.IsOnline())
         {
+            var currentVault = _storage.VaultPath;
+            lock (_secretLock)
+            {
+                if (_cachedSecretBytes is not null &&
+                    string.Equals(_cachedSecretVaultPath, currentVault, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _cachedSecretBytes;
+                }
+            }
+
             using var conn = _db.OpenConnection();
             var secretHex = GetOrInitSetting(conn, CookieSigningSecretKey, GenerateRandomHexSecret);
-            return Convert.FromHexString(secretHex);
+            var bytes = Convert.FromHexString(secretHex);
+            lock (_secretLock)
+            {
+                _cachedSecretVaultPath = currentVault;
+                _cachedSecretBytes = bytes;
+            }
+            return bytes;
         }
 
         return _offlineFallbackSecret;
@@ -152,19 +211,15 @@ public sealed class AuthService
         if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expiryUnix)
             return false;
 
-        if (_storage.IsOnline())
+        var dbSecret = GetExistingCookieSigningSecretBytes();
+        if (dbSecret is not null)
         {
-            using var conn = _db.OpenConnection();
-            var secretHex = GetSetting(conn, CookieSigningSecretKey);
-            if (!string.IsNullOrEmpty(secretHex))
+            var expectedDbSig = ComputeHmac(dbSecret, parts[0]);
+            if (CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(parts[1]),
+                Encoding.UTF8.GetBytes(expectedDbSig)))
             {
-                var expectedDbSig = ComputeHmac(Convert.FromHexString(secretHex), parts[0]);
-                if (CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(parts[1]),
-                    Encoding.UTF8.GetBytes(expectedDbSig)))
-                {
-                    return true;
-                }
+                return true;
             }
         }
 
@@ -187,20 +242,48 @@ public sealed class AuthService
             return false;
 
         var tokenHash = ComputeSha256Hex(rawToken);
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id FROM device_tokens WHERE token_hash = $hash LIMIT 1;";
-        cmd.Parameters.AddWithValue("$hash", tokenHash);
-        var result = cmd.ExecuteScalar();
-        if (result is null || result == DBNull.Value)
-            return false;
+        var nowUtc = DateTime.UtcNow;
 
-        var id = Convert.ToInt64(result);
-        using var upd = conn.CreateCommand();
-        upd.CommandText = "UPDATE device_tokens SET last_used_at = $now WHERE id = $id;";
-        upd.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
-        upd.Parameters.AddWithValue("$id", id);
-        upd.ExecuteNonQuery();
+        long id;
+        if (_tokenCache.TryGetValue(tokenHash, out var cached) &&
+            (nowUtc - cached.CachedAtUtc) < TimeSpan.FromSeconds(60))
+        {
+            id = cached.Id;
+        }
+        else
+        {
+            using var conn = _db.OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id FROM device_tokens WHERE token_hash = $hash LIMIT 1;";
+            cmd.Parameters.AddWithValue("$hash", tokenHash);
+            var result = cmd.ExecuteScalar();
+            if (result is null || result == DBNull.Value)
+                return false;
+
+            id = Convert.ToInt64(result);
+            _tokenCache[tokenHash] = (id, nowUtc);
+        }
+
+        // Throttle last_used_at updates to at most once every 5 minutes per device token
+        if (!_lastUsedUpdatedAt.TryGetValue(id, out var lastUpd) ||
+            (nowUtc - lastUpd) >= TimeSpan.FromMinutes(5))
+        {
+            _lastUsedUpdatedAt[id] = nowUtc;
+            try
+            {
+                using var conn = _db.OpenConnection();
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE device_tokens SET last_used_at = $now WHERE id = $id;";
+                upd.Parameters.AddWithValue("$now", nowUtc.ToString("O"));
+                upd.Parameters.AddWithValue("$id", id);
+                upd.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Best effort timestamp update; never fail an authorized request on lock contention
+            }
+        }
+
         return true;
     }
 
@@ -254,7 +337,9 @@ public sealed class AuthService
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "DELETE FROM device_tokens WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", id);
-        return cmd.ExecuteNonQuery() > 0;
+        var ok = cmd.ExecuteNonQuery() > 0;
+        if (ok) ClearCaches();
+        return ok;
     }
 
     private static string? ExtractDeviceToken(HttpContext ctx)

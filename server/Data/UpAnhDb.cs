@@ -21,10 +21,10 @@ public sealed class UpAnhDb
 
         EnsureInitialized();
 
-        var conn = new SqliteConnection($"Data Source={_storage.DbPath};Mode=ReadWriteCreate;Cache=Shared");
+        var conn = new SqliteConnection($"Data Source={_storage.DbPath};Mode=ReadWriteCreate;Pooling=True");
         conn.Open();
         using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys = ON;";
+        pragma.CommandText = "PRAGMA busy_timeout=15000; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys = ON;";
         pragma.ExecuteNonQuery();
         return conn;
     }
@@ -134,14 +134,15 @@ public sealed class UpAnhDb
 
             _storage.EnsureSubdirectories();
 
-            using var conn = new SqliteConnection($"Data Source={currentDb};Mode=ReadWriteCreate;Cache=Shared");
+            using var conn = new SqliteConnection($"Data Source={currentDb};Mode=ReadWriteCreate;Pooling=True");
             conn.Open();
 
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
-                PRAGMA busy_timeout=5000;
+                PRAGMA busy_timeout=15000;
+                PRAGMA wal_autocheckpoint=1000;
                 PRAGMA temp_store=MEMORY;
                 PRAGMA foreign_keys = ON;
 
