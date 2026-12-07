@@ -13,6 +13,8 @@ import '../models/media_item.dart';
 import '../services/api_client.dart';
 import '../services/live_cloud_store.dart';
 import '../theme/app_theme.dart';
+import '../widgets/folder_picker_sheet.dart';
+import '../widgets/share_sheet.dart';
 import '../widgets/zoomable_image.dart';
 
 class MediaViewerScreen extends StatefulWidget {
@@ -525,6 +527,13 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                               ],
                             ),
                           ),
+                          if (!widget.isTrashMode)
+                            IconButton(
+                              tooltip: 'Gửi file gốc qua App khác',
+                              onPressed: _busy ? null : _shareCurrent,
+                              icon: const Icon(Icons.ios_share_rounded,
+                                  color: Colors.white),
+                            ),
                           IconButton(
                             onPressed: _showInfoSheet,
                             icon: const Icon(Icons.info_outline,
@@ -596,16 +605,32 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                                       onTap: _toggleFavorite,
                                     ),
                                     _ActionBtn(
-                                      icon: Icons.download_rounded,
-                                      label: 'Lưu về máy',
-                                      color: Colors.white,
-                                      onTap: _saveToPhone,
+                                      icon: Icons.link_rounded,
+                                      label: 'Tạo link',
+                                      color: AppTheme.cyan,
+                                      onTap: () => showShareLinkSheet(
+                                        context: context,
+                                        config: widget.config,
+                                        targetType: 'media',
+                                        targetId: _current.id,
+                                        defaultTitle: _current.fileName,
+                                      ),
                                     ),
                                     _ActionBtn(
-                                      icon: Icons.share_rounded,
-                                      label: 'Chia sẻ',
+                                      icon: Icons.create_new_folder_outlined,
+                                      label: 'Thư mục',
                                       color: Colors.white,
-                                      onTap: _shareCurrent,
+                                      onTap: () => showFolderPickerSheet(
+                                        context: context,
+                                        config: widget.config,
+                                        mediaIds: [_current.id],
+                                      ),
+                                    ),
+                                    _ActionBtn(
+                                      icon: Icons.download_rounded,
+                                      label: 'Lưu máy',
+                                      color: Colors.white,
+                                      onTap: _saveToPhone,
                                     ),
                                     _ActionBtn(
                                       icon: Icons.delete_outline,

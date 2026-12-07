@@ -566,6 +566,7 @@ class SyncEngine {
     required AppConfig config,
     String albumName = 'Files',
     void Function(double pct, double speedBytesPerSec)? onProgress,
+    void Function(int mediaId)? onCompletedMediaId,
   }) async {
     if (!config.isConfigured || !await file.exists()) return false;
     final fileSize = await file.length();
@@ -584,6 +585,9 @@ class SyncEngine {
         deviceName: config.deviceName,
       );
       if (init.alreadyExists || init.uploadId == null) {
+        if (init.existingMediaId != null) {
+          onCompletedMediaId?.call(init.existingMediaId!);
+        }
         onProgress?.call(1.0, 0);
         return true;
       }
@@ -619,6 +623,7 @@ class SyncEngine {
       final completed = await api.completeUpload(uploadId);
       if (completed != null) {
         LiveCloudStore.instance.recordUploadedMedia(completed);
+        onCompletedMediaId?.call(completed.id);
       }
       onProgress?.call(1.0, 0);
       return true;

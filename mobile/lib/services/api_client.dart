@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 
+import '../models/drive_models.dart';
 import '../models/media_item.dart';
 
 class ServerStats {
@@ -88,12 +89,14 @@ class InitUploadResponse {
   final String? uploadId;
   final int offset;
   final int chunkSize;
+  final int? existingMediaId;
 
   const InitUploadResponse({
     required this.alreadyExists,
     required this.uploadId,
     required this.offset,
     required this.chunkSize,
+    this.existingMediaId,
   });
 }
 
@@ -347,6 +350,7 @@ class ApiClient {
       uploadId: map['uploadId'] as String?,
       offset: (map['offset'] as num?)?.toInt() ?? 0,
       chunkSize: (map['chunkSize'] as num?)?.toInt() ?? (8 * 1024 * 1024),
+      existingMediaId: (map['existingMediaId'] as num?)?.toInt(),
     );
   }
 
@@ -395,6 +399,257 @@ class ApiClient {
       if (decoded is Map<String, dynamic> &&
           decoded['media'] is Map<String, dynamic>) {
         return MediaItemModel.fromJson(decoded['media'] as Map<String, dynamic>);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  // ========== Drive Folders ==========
+
+  Future<CloudFolderView> fetchFolderView({int? folderId}) async {
+    final path = folderId == null ? '/api/folders' : '/api/folders/$folderId';
+    final req = await _http.getUrl(_uri(path));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Lỗi tải thư mục (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    final folderJson = map['folder'] as Map<String, dynamic>?;
+    final breadcrumbs = (map['breadcrumbs'] as List<dynamic>? ?? [])
+        .map((e) => CloudBreadcrumb.fromJson(e as Map<String, dynamic>))
+        .toList();
+    final folders = (map['folders'] as List<dynamic>? ?? [])
+        .map((e) => CloudFolderModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+    final items = (map['items'] as List<dynamic>? ?? [])
+        .map((e) => MediaItemModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+    return CloudFolderView(
+      folder: folderJson != null ? CloudFolderModel.fromJson(folderJson) : null,
+      breadcrumbs: breadcrumbs,
+      folders: folders,
+      items: items,
+    );
+  }
+
+  Future<List<CloudFolderModel>> fetchFlatFolders() async {
+    final req = await _http.getUrl(_uri('/api/folders?flat=1'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Lỗi tải danh sách thư mục (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['folders'] as List<dynamic>? ?? [])
+        .map((e) => CloudFolderModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<CloudFolderModel> createFolder({
+    required String name,
+    int? parentId,
+    String color = '#4f46e5',
+  }) async {
+    final req = await _http.postUrl(_uri('/api/folders'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({
+      'name': name,
+      'parentId': parentId,
+      'color': color,
+    }));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      final err = _extractError(body) ?? 'Tạo thư mục lỗi (${res.statusCode})';
+      throw HttpException(err);
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return CloudFolderModel.fromJson(map['folder'] as Map<String, dynamic>);
+  }
+
+  Future<CloudFolderModel> updateFolder(
+    int id, {
+    String? name,
+    String? color,
+  }) async {
+    final req = await _http.patchUrl(_uri('/api/folders/$id'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({
+      'name': ?name,
+      'color': ?color,
+    }));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      final err = _extractError(body) ?? 'Sửa thư mục lỗi (${res.statusCode})';
+      throw HttpException(err);
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return CloudFolderModel.fromJson(map['folder'] as Map<String, dynamic>);
+  }
+
+  Future<void> deleteFolder(int id) async {
+    final req = await _http.deleteUrl(_uri('/api/folders/$id'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    await res.drain<void>();
+    if (res.statusCode != 200) {
+      throw HttpException('Xóa thư mục lỗi (${res.statusCode})');
+    }
+  }
+
+  Future<int> addItemsToFolder(int folderId, List<int> mediaIds) async {
+    if (mediaIds.isEmpty) return 0;
+    final req = await _http.postUrl(_uri('/api/folders/$folderId/items'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'mediaIds': mediaIds}));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Thêm vào thư mục lỗi (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['added'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<int> removeItemsFromFolder(int folderId, List<int> mediaIds) async {
+    if (mediaIds.isEmpty) return 0;
+    final req =
+        await _http.postUrl(_uri('/api/folders/$folderId/items/remove'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({'mediaIds': mediaIds}));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Gỡ khỏi thư mục lỗi (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['removed'] as num?)?.toInt() ?? 0;
+  }
+
+  // ========== Public Shares ==========
+
+  Future<List<ShareLinkModel>> fetchShares() async {
+    final req = await _http.getUrl(_uri('/api/shares'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      throw HttpException('Lỗi tải danh sách chia sẻ (${res.statusCode})');
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return (map['shares'] as List<dynamic>? ?? [])
+        .map((e) => ShareLinkModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<ShareLinkModel> createShare({
+    required String targetType,
+    int? targetId,
+    List<int>? mediaIds,
+    String? title,
+    String? description,
+    String? password,
+    double? expiresInHours,
+    bool allowDownload = true,
+  }) async {
+    final req = await _http.postUrl(_uri('/api/shares'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({
+      'targetType': targetType,
+      'targetId': targetId,
+      'mediaIds': mediaIds,
+      'title': title,
+      'description': description,
+      'password': password,
+      'expiresInHours': expiresInHours,
+      'allowDownload': allowDownload,
+    }));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      final err = _extractError(body) ?? 'Tạo chia sẻ lỗi (${res.statusCode})';
+      throw HttpException(err);
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return ShareLinkModel.fromJson(map['share'] as Map<String, dynamic>);
+  }
+
+  Future<ShareLinkModel> updateShare(
+    int id, {
+    String? title,
+    String? description,
+    String? password,
+    bool clearPassword = false,
+    bool? allowDownload,
+    bool? isActive,
+    double? expiresInHours,
+    bool clearExpiry = false,
+  }) async {
+    final req = await _http.patchUrl(_uri('/api/shares/$id'));
+    req.headers.set('X-Api-Key', token);
+    req.headers.contentType = ContentType.json;
+    req.write(jsonEncode({
+      'title': ?title,
+      'description': ?description,
+      'password': ?password,
+      'clearPassword': clearPassword,
+      'allowDownload': ?allowDownload,
+      'isActive': ?isActive,
+      'expiresInHours': ?expiresInHours,
+      'clearExpiry': clearExpiry,
+    }));
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) {
+      final err = _extractError(body) ?? 'Cập nhật chia sẻ lỗi (${res.statusCode})';
+      throw HttpException(err);
+    }
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    return ShareLinkModel.fromJson(map['share'] as Map<String, dynamic>);
+  }
+
+  Future<void> deleteShare(int id) async {
+    final req = await _http.deleteUrl(_uri('/api/shares/$id'));
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    await res.drain<void>();
+    if (res.statusCode != 200) {
+      throw HttpException('Xóa chia sẻ lỗi (${res.statusCode})');
+    }
+  }
+
+  Future<Uint8List?> fetchShareQrBytes(int shareId, String fullUrl) async {
+    final uri = Uri.parse('$baseUrl/api/shares/$shareId/qr')
+        .replace(queryParameters: {'url': fullUrl});
+    final req = await _http.getUrl(uri);
+    req.headers.set('X-Api-Key', token);
+    final res = await req.close();
+    final body = await utf8.decoder.bind(res).join();
+    if (res.statusCode != 200) return null;
+    final map = jsonDecode(body) as Map<String, dynamic>;
+    final dataUri = map['qrDataUri'] as String?;
+    if (dataUri == null) return null;
+    const prefix = 'data:image/png;base64,';
+    final b64 = dataUri.startsWith(prefix)
+        ? dataUri.substring(prefix.length)
+        : dataUri;
+    return base64Decode(b64);
+  }
+
+  String? _extractError(String body) {
+    try {
+      final map = jsonDecode(body);
+      if (map is Map<String, dynamic>) {
+        return map['error'] as String?;
       }
     } catch (_) {}
     return null;

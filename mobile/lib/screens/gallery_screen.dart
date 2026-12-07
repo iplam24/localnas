@@ -15,6 +15,9 @@ import '../services/api_client.dart';
 import '../services/live_cloud_store.dart';
 import '../services/sync_engine.dart';
 import '../theme/app_theme.dart';
+import '../widgets/folder_picker_sheet.dart';
+import '../widgets/share_sheet.dart';
+import 'drive_screen.dart';
 import 'media_viewer_screen.dart';
 
 enum _GalleryFilter { all, image, video, file, favorite, trash }
@@ -584,6 +587,12 @@ class _GalleryScreenState extends State<GalleryScreen> {
               ),
               title: Text('Đã chọn ${_selectedIds.length}'),
               actions: [
+                if (_filter != _GalleryFilter.trash && _selectedIds.isNotEmpty)
+                  IconButton(
+                    tooltip: 'Gửi file gốc qua App khác',
+                    onPressed: _batchBusy ? null : _batchShare,
+                    icon: const Icon(Icons.ios_share_rounded),
+                  ),
                 TextButton(
                   onPressed: () {
                     setState(() {
@@ -629,6 +638,31 @@ class _GalleryScreenState extends State<GalleryScreen> {
                       ],
                     ),
               actions: [
+                IconButton(
+                  tooltip: 'Thư mục Drive',
+                  icon: const Icon(Icons.folder_shared_outlined),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => DriveScreen(config: widget.config),
+                      ),
+                    );
+                  },
+                ),
+                IconButton(
+                  tooltip: 'Liên kết đã chia sẻ',
+                  icon: const Icon(Icons.link_rounded),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => DriveScreen(
+                          config: widget.config,
+                          initialTab: 1,
+                        ),
+                      ),
+                    );
+                  },
+                ),
                 IconButton(
                   icon: Icon(_showSearch ? Icons.close : Icons.search),
                   onPressed: () {
@@ -835,6 +869,44 @@ class _GalleryScreenState extends State<GalleryScreen> {
                               ]
                             : [
                                 _BottomSelectAction(
+                                  icon: Icons.link_rounded,
+                                  label: 'Tạo link',
+                                  color: AppTheme.cyan,
+                                  onTap: () {
+                                    final ids = _selectedIds.toList();
+                                    if (ids.isEmpty) return;
+                                    final firstItem = _items
+                                        .where((e) => e.id == ids.first)
+                                        .firstOrNull;
+                                    showShareLinkSheet(
+                                      context: context,
+                                      config: widget.config,
+                                      targetType: ids.length == 1
+                                          ? 'media'
+                                          : 'collection',
+                                      targetId:
+                                          ids.length == 1 ? ids.first : null,
+                                      mediaIds: ids.length == 1 ? null : ids,
+                                      defaultTitle: ids.length == 1
+                                          ? (firstItem?.fileName ??
+                                              'Mục #${ids.first}')
+                                          : 'Chia sẻ ${ids.length} mục',
+                                    );
+                                  },
+                                ),
+                                _BottomSelectAction(
+                                  icon: Icons.create_new_folder_outlined,
+                                  label: 'Thư mục',
+                                  color: Colors.white,
+                                  onTap: () {
+                                    showFolderPickerSheet(
+                                      context: context,
+                                      config: widget.config,
+                                      mediaIds: _selectedIds.toList(),
+                                    );
+                                  },
+                                ),
+                                _BottomSelectAction(
                                   icon: Icons.favorite,
                                   label: 'Thích',
                                   color: Colors.pinkAccent,
@@ -845,12 +917,6 @@ class _GalleryScreenState extends State<GalleryScreen> {
                                   label: 'Lưu máy',
                                   color: Colors.white,
                                   onTap: _batchDownload,
-                                ),
-                                _BottomSelectAction(
-                                  icon: Icons.share_rounded,
-                                  label: 'Chia sẻ',
-                                  color: Colors.white,
-                                  onTap: _batchShare,
                                 ),
                                 _BottomSelectAction(
                                   icon: Icons.delete_outline,

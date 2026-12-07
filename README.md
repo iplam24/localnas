@@ -56,7 +56,7 @@ Thiết kế tập trung vào 3 tiêu chí: **siêu nhẹ RAM (~40–85MB lúc c
 - Tab **Quản trị & Ổ cứng**: Multi-Drive Pool (tự tràn khi đầy ổ), theo dõi dung lượng & RAM, QR ghép nối Tailscale, token thiết bị, tạo lại thumbnail, đổi mật khẩu.
 
 ### App Android (`UpAnh v2.0 VIP`)
-- **Tab Thư viện (Realtime)**: Duyệt ảnh/video/file đang nằm trên ổ cứng PC theo ngày; **mỗi khi đồng bộ xong 1 ảnh, ảnh mới tự nhảy lên đầu Thư viện ngay lập tức** không cần kéo tải lại; **nhấn giữ hoặc bấm `Chọn`** để thao tác hàng loạt; **Trình xem toàn màn hình mượt mà**: chụm 2 ngón phóng to (`1x–5x`), **chạm đúp để zoom phóng đại**, vuốt trái/phải đổi ảnh mượt (tự khóa vuốt chuyển trang khi đang zoom) và **vuốt xuống để đóng**.
+- **Tab Thư viện (Realtime & Drive & Chia sẻ)**: Duyệt ảnh/video/file đang nằm trên ổ cứng PC theo ngày; **mỗi khi đồng bộ xong 1 ảnh, ảnh mới tự nhảy lên đầu Thư viện ngay lập tức** không cần kéo tải lại; mở nhanh **Thư mục Drive** & **Link đã chia sẻ** ngay trên thanh tiêu đề; **nhấn giữ hoặc bấm `Chọn`** để tích chọn hàng loạt rồi **Tạo link chia sẻ (`/s/{token}`)** (có mật khẩu, thời hạn, QR code, gửi thẳng qua Zalo/Messenger) hoặc **Thêm vào thư mục Drive**; **Trình xem toàn màn hình mượt mà**: chụm 2 ngón phóng to (`1x–5x`), **chạm đúp để zoom phóng đại**, vuốt trái/phải đổi ảnh mượt (tự khóa vuốt chuyển trang khi đang zoom) và **vuốt xuống để đóng**.
 - **Tab Dọn ảnh (Tinder-style 60fps — Load tức thì)**:
   - Mở siêu nhanh nhờ nạp lô đầu 8 ảnh và **stream ngầm liên tục**, giải mã ảnh 2 pha (*micro-thumb tức thì -> ảnh nét 720px*). Hỗ trợ chạm vào thẻ để **mở zoom chi tiết**.
   - Hỗ trợ 3 chế độ: **`Trên máy`**, **`Ổ cứng PC`**, hoặc **`Cả 2 nơi`**.
@@ -83,9 +83,10 @@ D:\upanh\
 │   ├── android\                 # Gradle config, AndroidManifest permissions, Launcher icons
 │   ├── assets\logo.png          # Logo ứng dụng
 │   └── lib\
-│       ├── models\              # AppConfig, MediaItemModel
-│       ├── services\            # ApiClient, ConfigStore, SyncEngine, BackgroundSyncManager
-│       ├── screens\             # Gallery, MediaViewer, SwipeReview, FreeSpace, Home, Albums, Settings, QrScan
+│       ├── models\              # AppConfig, MediaItemModel, CloudFolderModel, ShareLinkModel
+│       ├── services\            # ApiClient, ConfigStore, LiveCloudStore, SyncEngine, BackgroundSyncManager
+│       ├── screens\             # Gallery, Drive, MediaViewer, SwipeReview, FreeSpace, Home, Albums, Settings, QrScan
+│       ├── widgets\             # ZoomableImageWidget, ShareLinkSheet, FolderPickerSheet
 │       └── theme\               # Dark Obsidian theme
 ├── deploy\
 │   ├── deploy-iis.ps1           # Script PowerShell tự động deploy lên IIS
